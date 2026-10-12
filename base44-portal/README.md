@@ -213,13 +213,33 @@ login pages (`public_without_login`), so anyone can create an account on the set
 account nobody added sees "you're signed in — no data linked yet", because access is the
 `portal_users` row, not the account.
 
-Users shows each login as **Active** (has signed in), **Invited** (has not yet — the row's
-send button resends the invitation the same way), **Paused**
-(`rejected`: signs in to nothing until resumed) or **Not activated** (`pending`, only logins
-invited before invites created them approved). Opening a row runs an **access check** in the
-portal's own order — login on, access held, a visible campaign reached, one that ran in the last
-30 days (the range the portal opens on), signed in — with the fix next to the first failure and a
-_Preview as them_ button; a row whose check finds nothing to show carries a warning on its status.
+Users lists **everyone with a sign-in**, not only portal logins: the portal logins
+(`listPortalUsers`) merged by address with the app's accounts (the `app-users` function, below).
+A login shows as **Active** (has signed in), **Invited** (has not yet — the row's send button
+resends the invitation the same way), **Paused** (`rejected`: signs in to nothing until resumed)
+or **Not activated** (`pending`, only logins invited before invites created them approved). An
+account with no login is **Pending** — they signed up on their own and see nothing — or, for an
+admin, **Admin only**. Pending people are also on Home ("N people waiting for access"). _Give
+access_ opens Add person with their address: it creates the login with the chosen access and
+emails them "Your DOT Analytics access is ready" (`invite-email`, kind `access`) instead of an
+invitation, since they already have an account. Opening a login's row runs an **access check** in
+the portal's own order — login on, access held, a visible campaign reached, one that ran in the
+last 30 days (the range the portal opens on), signed in — with the fix next to the first failure
+and a _Preview as them_ button; a row whose check finds nothing to show carries a warning.
+
+**Roles.** Every account is an **Admin** or a **User** (Base44's own role), shown in the Role
+column and changed from it, with a confirmation; nobody can change their own. Admin opens this
+console, which takes two things: the Base44 `admin` role (`staff` checks it) and an approved admin
+row on the VPS (`requireAdmin`). The `app-users` function keeps them together — it calls
+`setConsoleAdmin` as the acting admin first (the role rules from `roleChangeError`, an
+`console.role` audit entry; promoting provisions and approves the row, demoting makes it a
+`member`), then sets the Base44 role. The VPS row is also MetaConsole's, so an admin here is an
+admin there, and removing one removes both. An Admin whose VPS row is missing or unapproved (made
+admin in the Base44 dashboard directly) carries a warning and a one-click _Approve_.
+
+`app-users` (`base44-portal/functions/app-users/entry.ts`) is admin-only, reads accounts with the
+service role, and asks the VPS (`listUsers` / `setConsoleAdmin`, `X-Actor-Email` = the caller)
+before it reads or changes anything, so it refuses exactly whom `staff` refuses.
 
 Steps 2 and 3 are optional — names and commission both have defaults that work. If the client's
 Notion board has no ad accounts on it yet, the brand screen says so and data appears as soon as
@@ -390,10 +410,11 @@ cat base44-portal/client/portal.js \
 | `base44-portal/functions/staff-stream/entry.ts`        | `base44/functions/staff-stream/entry.ts`        |
 | `base44-portal/functions/invite-email/entry.ts`        | `base44/functions/invite-email/entry.ts`        |
 | `base44-portal/functions/report-schedules/entry.ts`    | `base44/functions/report-schedules/entry.ts`    |
+| `base44-portal/functions/app-users/entry.ts`           | `base44/functions/app-users/entry.ts`           |
 | `base44-portal/workflows/send-scheduled-reports.jsonc` | `base44/workflows/Send scheduled reports.jsonc` |
 
 Secrets are already set on the app (`PORTAL_API_URL`, `PORTAL_API_TOKEN`, and `VPS_API_URL`,
-`VPS_API_TOKEN` for `staff` and `report-schedules`). To rotate: change `/opt/meta-next/.env`,
+`VPS_API_TOKEN` for `staff`, `report-schedules` and `app-users`). To rotate: change `/opt/meta-next/.env`,
 `systemctl restart meta-web-next`, then re-set the Base44 secret.
 
 ```bash

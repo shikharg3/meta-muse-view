@@ -55,6 +55,26 @@ export async function callStaff(op, data) {
   throw new StaffError(op, readError(null, op, res.status));
 }
 
+/**
+ * The app's sign-in accounts and their admin/user role (`app-users` backend function): `list`, or
+ * `setRole` with `{ email, role }`. Same envelope and errors as `callStaff` — the function asks the
+ * VPS as the caller first, so "not an admin" and "not approved yet" arrive exactly as they do there.
+ */
+export async function callAppUsers(action, data = {}) {
+  const res = await base44.functions.fetch("/app-users", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ action, ...data }),
+  });
+
+  const body = await res.json().catch(() => null);
+  if (body && typeof body === "object" && "ok" in body) {
+    if (body.ok === true) return body.data;
+    throw new StaffError(`app-users/${action}`, readError(body.error, action, res.status));
+  }
+  throw new StaffError(`app-users/${action}`, readError(null, action, res.status));
+}
+
 /** True when the signed-in account is not an agency admin — the UI shows "not authorised". */
 export function isNotAdmin(err) {
   return err instanceof StaffError && err.info.code === "forbidden";

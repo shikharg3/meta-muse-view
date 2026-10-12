@@ -1,8 +1,9 @@
 import { createClientFromRequest } from "npm:@base44/sdk";
 
 /**
- * The portal's two account emails, sent for the admin console: the invitation (`invite`) and the
- * setup instructions for an account the admin created with a password (`setup`).
+ * The portal's three account emails, sent for the admin console: the invitation (`invite`), the
+ * setup instructions for an account the admin created with a password (`setup`), and "your access
+ * is ready" (`access`) for someone who signed up on their own and has just been given access.
  *
  * They have to be sent from here. Base44 refuses `Core.SendEmail` from the browser ("blocked from
  * direct app-runtime calls"), whoever is signed in, so the console's direct calls always failed and
@@ -20,7 +21,7 @@ const APP_NAME = "DOT Analytics";
 const PORTAL_URL = "https://analytics.dotaudiences.com";
 const EMAIL = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
 
-type Kind = "invite" | "setup";
+type Kind = "invite" | "setup" | "access";
 interface Input {
   kind: Kind;
   email: string;
@@ -37,7 +38,8 @@ const escape = (s: string) =>
 
 /** `SendEmail` delivers the body as HTML, so line breaks have to be paragraphs. */
 function html(paragraphs: string[], button: { href: string; label: string }): string {
-  const p = (s: string) => `<p style="margin:0 0 14px;font:15px/1.5 Arial,sans-serif;color:#1f1f29">${s}</p>`;
+  const p = (s: string) =>
+    `<p style="margin:0 0 14px;font:15px/1.5 Arial,sans-serif;color:#1f1f29">${s}</p>`;
   const [first, ...rest] = paragraphs;
   return [
     p(first),
@@ -51,6 +53,19 @@ function compose({ kind, email, name, password }: Input): { subject: string; bod
   const who = escape(email);
   const login = `<a href="${PORTAL_URL}/login">${PORTAL_URL.replace("https://", "")}/login</a>`;
 
+  if (kind === "access") {
+    return {
+      subject: `Your ${APP_NAME} access is ready`,
+      body: html(
+        [
+          `${hello}<br><br>Your ${APP_NAME} client portal account now has access to your advertising results. Sign in with ${who} to see them.`,
+          `Forgotten your password? Click <b>Forgot password?</b> on the sign-in page.`,
+          `If the button doesn't work, open this link: ${login}`,
+        ],
+        { href: `${PORTAL_URL}/login`, label: "Sign in" },
+      ),
+    };
+  }
   if (kind === "invite") {
     const setup = `${PORTAL_URL}/register?email=${encodeURIComponent(email)}`;
     return {
@@ -85,12 +100,15 @@ function compose({ kind, email, name, password }: Input): { subject: string; bod
 function parse(raw: unknown): Input | string {
   if (!raw || typeof raw !== "object") return "Send a JSON object.";
   const r = raw as Record<string, unknown>;
-  if (r.kind !== "invite" && r.kind !== "setup") return 'kind must be "invite" or "setup".';
+  if (r.kind !== "invite" && r.kind !== "setup" && r.kind !== "access")
+    return 'kind must be "invite", "setup" or "access".';
   const email = typeof r.email === "string" ? r.email.trim().toLowerCase() : "";
   if (!EMAIL.test(email) || email.length > 254) return "A valid email address is required.";
   const name = typeof r.name === "string" && r.name.trim() ? r.name.trim().slice(0, 100) : null;
   const password =
-    r.kind === "setup" && typeof r.password === "string" && r.password ? r.password.slice(0, 200) : null;
+    r.kind === "setup" && typeof r.password === "string" && r.password
+      ? r.password.slice(0, 200)
+      : null;
   return { kind: r.kind, email, name, password };
 }
 
@@ -102,7 +120,11 @@ export default async function (req: Request): Promise<Response> {
   try {
     user = await createClientFromRequest(req).auth.me();
   } catch (e) {
-    return fail(401, "unauthorized", `Not signed in — ${e instanceof Error ? e.message : String(e)}`);
+    return fail(
+      401,
+      "unauthorized",
+      `Not signed in — ${e instanceof Error ? e.message : String(e)}`,
+    );
   }
   if (!user?.email) return fail(401, "unauthorized", "Sign in first.");
   // Fail closed on an absent role: a missing field must never read as "admin".
