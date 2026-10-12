@@ -181,7 +181,7 @@ working default.
    calls") for every caller, admins included, so the console's earlier direct calls always failed
    silently into the fallback. The function requires the Base44 `admin` role, sends with the
    service role, and is templated — the console sends only `{kind: "invite" | "setup", email,
-   name, password?}`, never a subject, body or link — so a compromised admin page can send nothing
+name, password?}`, never a subject, body or link — so a compromised admin page can send nothing
    but these two emails, linking only to `https://analytics.dotaudiences.com`. It reaches an
    address that has never signed up because the app is on a paid plan with its own verified domain.
    Base44's own invitation (`users.inviteUser`) is the fallback when ours cannot be sent, and the
@@ -201,6 +201,7 @@ working default.
    password. The activation page takes email, code and password on one screen, can email a fresh
    code, and signs them in. If an email fails, the form offers the link it would have carried to
    copy instead. Base44 has no way to set an already-verified password.
+
 5. **Adjust access later.** A row's _Manage access_ on Users lists every Client, its Brands
    and their campaigns: a whole Client (every campaign it owns, now and in future), one Brand, or
    single campaigns. A grant pointing at a campaign the Client's owner no longer owns is ignored,
@@ -315,6 +316,57 @@ admin (`requireAdmin()`), writes a `portal.view_as.chat` audit entry per turn, a
 turn as the previewed login — logged with `viewed_by`, not counted against their daily limit. The
 JSON `viewPortalAs` op cannot carry a stream, hence the second function.
 
+## Reports: templates and scheduled emails
+
+The Reports page (`/reports`) builds a report with `portalReport` — every figure from
+`buildRows` (`src/server/fns/portal-report.ts`), each day's spend at that day's commission, like
+every other portal number. On top of the builder:
+
+- **Templates** are personal: _Save as template_ keeps the builder's whole configuration (brands,
+  campaigns, range, columns, breakdown, granularity) under a name unique per login, and the star
+  in _Templates_ marks the one the page opens with (at most one). Stored as configurations only in
+  `portal_report_templates`; brand and campaign ids are filters re-applied over the caller's scope
+  on load, so a template never reaches anything its owner has since lost.
+- **Schedules** (_Schedule email_) email the report daily, weekly (a weekday) or monthly (day
+  1-28) at an hour on the creator's browser time zone. Each email covers a period resolved on the
+  day it is sent — yesterday, the last 7/14/30 days, last week (Mon–Sun) or last month — always
+  complete days. The email is the figures in a table (up to 25 rows, plus the total) and an
+  _Open report_ button: `/reports?r=<base64url config>` opens that exact report, same filters and
+  dates, where the CSV/PDF live. Signed out, the login now returns to the link (`returnTo`).
+- **Recipients** are portal logins whose OWN grants cover every campaign in the report
+  (`portalReportRecipients`). Checked on save and again before every send, so someone who loses
+  access drops out of the next email, and the schedule says so.
+
+Ops (all `portal*`, the caller's own rows only): `portalReportTemplates`,
+`portalSaveReportTemplate`, `portalDeleteReportTemplate`, `portalReportSchedules`,
+`portalSaveReportSchedule`, `portalDeleteReportSchedule`, `portalReportRecipients`. Refusals a
+person can act on ("you already have a template called …") come back as `{ error }` in `data`.
+An admin previewing a client can use them too; each write is audited as `portal.view_as.write`.
+
+**Who sends the email.** The VPS has no mail and Base44 cannot read the figures, so:
+
+```
+workflow "Send scheduled reports" (cron 2 * * * *, UTC)
+  └─▶ function report-schedules ──VPS_API_TOKEN──▶ POST /api/v1/report-schedules/claim
+        │                                            claims due schedules (last_run_date, one
+        │                                            conditional UPDATE), builds each report,
+        │                                            returns finished emails
+        ├─ Core.SendEmail (service role), one per recipient
+        └──────────────────────────────VPS_API_TOKEN──▶ POST /api/v1/report-schedules/settle
+```
+
+Delivery is at most once: the day is claimed before the report is built, so overlapping or
+repeated runs cannot send twice, and a failure is recorded on the schedule (shown under it on the
+Reports page) rather than retried into a duplicate. The two routes are the only staff routes that
+take no actor. The function refuses a signed-in non-admin; an admin can run it by hand
+(`base44.functions.invoke('report-schedules')`) to send whatever is due now. Base44 limits how many
+emails one address gets from the app per hour (about three) — a person on several schedules at
+the same hour may get "Couldn't deliver to …" on the later ones.
+
+The workflow was created through the Base44 Apps API (`POST /api/apps/{app}/workflows`); its
+definition is mirrored in `base44-portal/workflows/send-scheduled-reports.jsonc`. Runs:
+`base44 workflows runs --app-id 6a91757327c7555d5f5a8f91`.
+
 ## Pushing a change
 
 Writing the file into the sandbox **is** the deploy (auto-committed ~5s). Never run `base44 deploy`,
@@ -328,18 +380,21 @@ cat base44-portal/client/portal.js \
   | base44 sandbox write src/api/portal.js --overwrite --app-id "$BASE44_APP_ID" --json
 ```
 
-| this repo (source of truth for review)           | the Base44 sandbox                        |
-| ------------------------------------------------ | ----------------------------------------- |
-| `base44-portal/functions/portal/entry.ts`        | `base44/functions/portal/entry.ts`        |
-| `base44-portal/client/portal.js`                 | `src/api/portal.js`                       |
-| `base44-portal/client/viewAs.js`                 | `src/lib/viewAs.js`                       |
-| `base44-portal/client/staff.js`                  | `src/api/staff.js`                        |
-| `base44-portal/functions/portal-stream/entry.ts` | `base44/functions/portal-stream/entry.ts` |
-| `base44-portal/functions/staff-stream/entry.ts`  | `base44/functions/staff-stream/entry.ts`  |
-| `base44-portal/functions/invite-email/entry.ts`  | `base44/functions/invite-email/entry.ts`  |
+| this repo (source of truth for review)                 | the Base44 sandbox                              |
+| ------------------------------------------------------ | ----------------------------------------------- |
+| `base44-portal/functions/portal/entry.ts`              | `base44/functions/portal/entry.ts`              |
+| `base44-portal/client/portal.js`                       | `src/api/portal.js`                             |
+| `base44-portal/client/viewAs.js`                       | `src/lib/viewAs.js`                             |
+| `base44-portal/client/staff.js`                        | `src/api/staff.js`                              |
+| `base44-portal/functions/portal-stream/entry.ts`       | `base44/functions/portal-stream/entry.ts`       |
+| `base44-portal/functions/staff-stream/entry.ts`        | `base44/functions/staff-stream/entry.ts`        |
+| `base44-portal/functions/invite-email/entry.ts`        | `base44/functions/invite-email/entry.ts`        |
+| `base44-portal/functions/report-schedules/entry.ts`    | `base44/functions/report-schedules/entry.ts`    |
+| `base44-portal/workflows/send-scheduled-reports.jsonc` | `base44/workflows/Send scheduled reports.jsonc` |
 
-Secrets are already set on the app (`PORTAL_API_URL`, `PORTAL_API_TOKEN`). To rotate: change
-`/opt/meta-next/.env`, `systemctl restart meta-web-next`, then re-set the Base44 secret.
+Secrets are already set on the app (`PORTAL_API_URL`, `PORTAL_API_TOKEN`, and `VPS_API_URL`,
+`VPS_API_TOKEN` for `staff` and `report-schedules`). To rotate: change `/opt/meta-next/.env`,
+`systemctl restart meta-web-next`, then re-set the Base44 secret.
 
 ```bash
 BASE44_APP_ID=6a91757327c7555d5f5a8f91 base44 secrets list

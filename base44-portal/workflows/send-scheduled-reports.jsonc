@@ -1,0 +1,33 @@
+// Mirror of the Base44 workflow "Send scheduled reports" (app 6a91757327c7555d5f5a8f91, workflow
+// 6accc1da5d6d0020eeab8261), which Base44 keeps as `base44/workflows/Send scheduled reports.jsonc`.
+// Created with the Apps API (POST /api/apps/{app}/workflows); edit it there or in the dashboard,
+// not by writing this file into the sandbox. See README "Reports: templates and scheduled emails".
+{
+  "name": "Send scheduled reports",
+  "description": "Every hour, emails the client portal's scheduled reports that are due (the report-schedules function asks the analytics server which are due and sends them).",
+  "trigger": {
+    "config": {
+      "trigger_type": "scheduled",
+      "schedule_mode": "recurring",
+      "cron_expression": "2 * * * *",
+      "timezone": "UTC",
+    },
+  },
+  "definition": {
+    "document": {
+      "dsl": "1.0.0",
+      "namespace": "base44",
+      "name": "send-scheduled-reports",
+      "version": "1.0.0",
+    },
+    "do": [
+      {
+        "send_due_reports": {
+          "call": "invoke_backend_function",
+          "with": { "function_name": "report-schedules" },
+          "then": "end",
+        },
+      },
+    ],
+  },
+}
