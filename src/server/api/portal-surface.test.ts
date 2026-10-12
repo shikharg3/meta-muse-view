@@ -27,8 +27,15 @@ const CLIENT_REACHABLE_OPS = [
   "portalCampaign",
   "portalCampaigns",
   "portalCreatives",
+  "portalDeleteReportSchedule",
+  "portalDeleteReportTemplate",
   "portalOverview",
   "portalReport",
+  "portalReportRecipients",
+  "portalReportSchedules",
+  "portalReportTemplates",
+  "portalSaveReportSchedule",
+  "portalSaveReportTemplate",
 ] as const;
 
 test("the portal token reaches exactly the reviewed client-facing ops", () => {

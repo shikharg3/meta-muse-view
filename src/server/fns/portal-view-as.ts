@@ -42,16 +42,18 @@ const refuse = (code: string, message: string): PortalAnswer => ({
  *   activity; an agency preview is not the client opening the portal.
  * - **Audited once per preview, not per op.** `portalBootstrap` is the first call the portal makes
  *   and it repeats only when its cache expires, so it marks a session; auditing every chart would
- *   bury the log in page renders.
+ *   bury the log in page renders. A WRITE is the exception — saving or deleting a report template
+ *   or schedule changes the client's own data — so each one is audited with the op's name.
  */
 export async function runPortalOpAs(
   email: string,
-  op: Pick<Op, "name" | "run"> | null,
+  op: Pick<Op, "name" | "mode" | "run"> | null,
   data: unknown,
 ): Promise<PortalAnswer> {
   await requireAdmin();
   if (!op) return refuse("unknown_op", "Only client-facing portal ops can be viewed as a client.");
   if (op.name === "portalBootstrap") await audit("portal.view_as", email);
+  if (op.mode === "write") await audit("portal.view_as.write", `${email}: ${op.name}`);
 
   const actor = await resolvePortalActor(email);
   if (!actor) return refuse("unknown_actor", "This account has no portal access.");

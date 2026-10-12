@@ -7,6 +7,12 @@ import { env } from "@/lib/env";
 import { handleChatStream } from "@/server/agent/stream";
 import { handlePortalChat } from "@/server/agent/portal/turn";
 import { streamPortalChatAs } from "@/server/fns/portal-view-as";
+import {
+  claimDueReports,
+  claimInput,
+  settleInput,
+  settleReports,
+} from "@/server/fns/portal-report-schedules";
 import { runAsPortalActor } from "@/portal/context";
 import { resolvePortalActor, touchPortalActor, type PortalActor } from "@/portal/scope";
 import { allOps, lookupOp } from "./ops";
@@ -41,6 +47,14 @@ const CHAT_STREAM_PATH = `${PREFIX}chat/stream`;
 const PORTAL_CHAT_STREAM_PATH = `${PREFIX}portal/chat/stream`;
 /** The same assistant for an admin previewing a client, on the STAFF audience (`viewPortalAs`). */
 const VIEW_AS_CHAT_STREAM_PATH = `${PREFIX}viewPortalAs/chat/stream`;
+/**
+ * The scheduled-report sweep's two calls, from the Base44 `report-schedules` function on the STAFF
+ * token (`src/server/fns/portal-report-schedules.ts`). The only staff routes with no actor: a
+ * workflow has no signed-in user to assert, and these act on every schedule rather than for anyone.
+ * They can only send what is due, to whom it is due — nothing a caller passes widens either.
+ */
+const REPORT_SCHEDULES_CLAIM_PATH = `${PREFIX}report-schedules/claim`;
+const REPORT_SCHEDULES_SETTLE_PATH = `${PREFIX}report-schedules/settle`;
 
 const envelope = z.object({ op: z.string().min(1).optional(), data: z.unknown().optional() });
 
@@ -229,6 +243,26 @@ async function handlePortalRequest(request: Request, url: URL): Promise<Response
   }
 }
 
+/** The sweep's claim (`claim` true) or settle call — see `REPORT_SCHEDULES_CLAIM_PATH`. */
+async function handleReportSchedules(request: Request, claim: boolean): Promise<Response> {
+  if (request.method !== "POST") return fail(405, "method_not_allowed", "POST only.");
+  let raw: unknown;
+  try {
+    raw = await request.json();
+  } catch {
+    return fail(400, "bad_request", "Body must be JSON.");
+  }
+  const op = claim ? "report-schedules/claim" : "report-schedules/settle";
+  try {
+    const data = claim
+      ? { emails: await claimDueReports(claimInput.parse(raw).portalUrl) }
+      : await settleReports(settleInput.parse(raw).results);
+    return Response.json({ ok: true, data });
+  } catch (e) {
+    return errorResponse(op, e);
+  }
+}
+
 /**
  * Answer an API request, or return `null` when the path is not ours.
  *
@@ -275,6 +309,13 @@ export async function handleApiRequest(request: Request): Promise<Response | nul
   }
 
   if (audience === "portal") return handlePortalRequest(request, url);
+
+  if (
+    url.pathname === REPORT_SCHEDULES_CLAIM_PATH ||
+    url.pathname === REPORT_SCHEDULES_SETTLE_PATH
+  ) {
+    return handleReportSchedules(request, url.pathname === REPORT_SCHEDULES_CLAIM_PATH);
+  }
 
   // Outside the op's try/catch, so an unreachable database here would otherwise escape to
   // `src/server.ts` and be answered with the HTML error page — a machine caller must always get

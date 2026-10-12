@@ -1231,3 +1231,113 @@ export const portalChatTurns = pgTable(
   },
   (t) => [index("portal_chat_turns_user_created_idx").on(t.portalUserId, t.createdAt)],
 );
+
+/**
+ * A portal user's saved report builder settings — "templates" on the Reports page. Personal: only
+ * the login that saved one lists, loads or changes it.
+ *
+ * `config` is the builder's own configuration (`templateConfig` in `src/portal/report-schedule.ts`),
+ * kept as one validated document because the builder, not the database, is what reads it back. It
+ * holds brand and campaign ids as FILTERS: loading a template re-applies them over the caller's
+ * current scope, so a template can never reach anything its owner has since lost.
+ *
+ * `is_default` marks the one the Reports page opens with; `saveReportTemplate` keeps it to at most
+ * one per login. Names are unique per login, case-insensitively, so "Save" over an existing name is
+ * an update the builder can offer instead of a twin. Applied as additive DDL on `meta`:
+ *   CREATE TABLE IF NOT EXISTS portal_report_templates (
+ *     id text PRIMARY KEY,
+ *     portal_user_id text NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
+ *     name text NOT NULL,
+ *     config jsonb NOT NULL,
+ *     is_default boolean NOT NULL DEFAULT false,
+ *     created_at timestamptz NOT NULL DEFAULT now(),
+ *     updated_at timestamptz NOT NULL DEFAULT now());
+ *   CREATE UNIQUE INDEX IF NOT EXISTS portal_report_templates_user_name_idx
+ *     ON portal_report_templates (portal_user_id, lower(name));
+ */
+export const portalReportTemplates = pgTable(
+  "portal_report_templates",
+  {
+    id: text("id").primaryKey(), // crypto.randomUUID()
+    portalUserId: text("portal_user_id")
+      .notNull()
+      .references(() => portalUsers.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    config: jsonb("config").notNull(),
+    isDefault: boolean("is_default").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("portal_report_templates_user_name_idx").on(t.portalUserId, sql`lower(${t.name})`),
+  ],
+);
+
+/**
+ * A portal report emailed on a schedule, to portal users who can see everything in it.
+ *
+ * The clock is Base44's: an hourly workflow calls the `report-schedules` function, which asks the
+ * VPS which schedules are due (`POST /api/v1/report-schedules/claim`, staff token), sends what it is
+ * handed with Base44's `SendEmail`, and reports back (`…/settle`). See
+ * `src/server/fns/portal-report-schedules.ts`.
+ *
+ * `hour` is on the schedule's own `timezone` wall clock (the creator's browser zone), and
+ * `last_run_date` — that zone's calendar date — is the idempotency claim, exactly as
+ * `ask_schedules` uses it: it is set before anything is sent, so an overlapping or repeated sweep
+ * cannot send the same day twice. `config` is the builder configuration WITHOUT a date range;
+ * `period` names the window each send covers, resolved on the day it runs.
+ *
+ * `recipient_ids` are `portal_users` ids. They are re-checked on every send: a recipient is mailed
+ * only while their own grants cover every campaign in the report, so a schedule outliving
+ * someone's access cannot keep delivering to them. Applied as additive DDL on `meta`:
+ *   CREATE TABLE IF NOT EXISTS portal_report_schedules (
+ *     id text PRIMARY KEY,
+ *     portal_user_id text NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
+ *     name text NOT NULL,
+ *     config jsonb NOT NULL,
+ *     period text NOT NULL,
+ *     cadence text NOT NULL,
+ *     weekday integer,
+ *     month_day integer,
+ *     hour integer NOT NULL,
+ *     timezone text NOT NULL,
+ *     recipient_ids text[] NOT NULL DEFAULT '{}',
+ *     active boolean NOT NULL DEFAULT true,
+ *     last_run_date text,
+ *     last_sent_at timestamptz,
+ *     last_status text,
+ *     last_note text,
+ *     created_at timestamptz NOT NULL DEFAULT now(),
+ *     updated_at timestamptz NOT NULL DEFAULT now());
+ *   CREATE INDEX IF NOT EXISTS portal_report_schedules_user_idx
+ *     ON portal_report_schedules (portal_user_id);
+ */
+export const portalReportSchedules = pgTable(
+  "portal_report_schedules",
+  {
+    id: text("id").primaryKey(), // crypto.randomUUID()
+    portalUserId: text("portal_user_id")
+      .notNull()
+      .references(() => portalUsers.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    config: jsonb("config").notNull(),
+    period: text("period").notNull(), // `SchedulePeriod`
+    cadence: text("cadence").notNull(), // "daily" | "weekly" | "monthly"
+    weekday: integer("weekday"), // 1=Mon … 7=Sun; only read when cadence = "weekly"
+    monthDay: integer("month_day"), // 1-28; only read when cadence = "monthly"
+    hour: integer("hour").notNull(), // 0-23 on `timezone`'s clock
+    timezone: text("timezone").notNull(), // IANA zone
+    recipientIds: text("recipient_ids")
+      .array()
+      .notNull()
+      .default(sql`'{}'::text[]`),
+    active: boolean("active").notNull().default(true),
+    lastRunDate: text("last_run_date"), // YYYY-MM-DD in `timezone`; the claim
+    lastSentAt: timestamp("last_sent_at", { withTimezone: true }),
+    lastStatus: text("last_status"), // "sent" | "partial" | "failed" | "skipped"
+    lastNote: text("last_note"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("portal_report_schedules_user_idx").on(t.portalUserId)],
+);
