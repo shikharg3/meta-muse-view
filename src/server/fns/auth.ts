@@ -5,6 +5,7 @@ import { db, schema } from "@/db/client";
 import { SESSION_COOKIE, verifySession } from "@/lib/auth/session";
 import {
   findUserById,
+  provisionFederatedUser,
   toPublicUser,
   listAllUsers,
   setUserStatus,
@@ -155,6 +156,65 @@ export async function removeUser(id: string): Promise<{ ok: boolean; error?: str
     return { ok: false, error: "Only a superadmin can delete a superadmin." };
   await deleteUser(id);
   await audit("user.delete", `deleted ${target?.email ?? id}`);
+  return { ok: true };
+}
+
+/**
+ * Make an address an agency admin (`admin: true`), or take that away — the role switch on the DOT
+ * Analytics admin console's Users page.
+ *
+ * That console is gated twice: Base44's `admin` role (the `staff` function checks it) and an
+ * approved admin row here (`requireAdmin`). Base44's `app-users` function calls this FIRST, as the
+ * acting admin, and changes the Base44 role only once this has agreed — so every rule below (no
+ * self-change, superadmin only by a superadmin) holds for the console too, and the change is
+ * audited here.
+ *
+ * Promoting provisions the row if the address has never called the API, then makes it an approved
+ * admin; a superadmin stays one. Demoting turns an admin into a `member` and leaves its approval
+ * alone. Both sides of the console's gate move together on purpose: this row is also what makes
+ * someone an admin in MetaConsole, and an admin removed from the console must not keep it there.
+ */
+export async function updateConsoleAdmin(
+  email: string,
+  admin: boolean,
+): Promise<{ ok: boolean; error?: string }> {
+  const me = await currentUser();
+  if (!me || !isAdmin(me.role)) return { ok: false, error: "Forbidden" };
+  const address = email.trim().toLowerCase();
+  if (address === me.email.toLowerCase())
+    return { ok: false, error: "You can't change your own role." };
+
+  let target = (await listAllUsers()).find((u) => u.email === address) ?? null;
+  if (!target && admin) {
+    const row = await provisionFederatedUser(address);
+    if (!row) return { ok: false, error: "That is not a valid email address." };
+    target = { ...toPublicUser(row), lastLoginAt: null, createdAt: "", envPinned: false };
+  }
+  if (!target) {
+    // Never called the API, so there is no admin here to remove: only Base44's role moves.
+    await audit("console.role", `set ${address} to user`);
+    return { ok: true };
+  }
+
+  if (admin ? !isAdmin(target.role) : isAdmin(target.role)) {
+    const error = roleChangeError({
+      actorId: me.id,
+      actorRole: me.role,
+      targetId: target.id,
+      targetRole: target.role,
+      targetEnvPinned: target.envPinned,
+      nextRole: admin ? "admin" : "member",
+    });
+    if (error) return { ok: false, error };
+    await setUserRole(target.id, admin ? "admin" : "member");
+  }
+  if (admin && target.status !== "approved") {
+    if (isSuperadmin(target.role) && !isSuperadmin(me.role)) {
+      return { ok: false, error: "Only a superadmin can change a superadmin's access." };
+    }
+    await setUserStatus(target.id, "approved");
+  }
+  await audit("console.role", `set ${address} to ${admin ? "admin" : "user"}`);
   return { ok: true };
 }
 
