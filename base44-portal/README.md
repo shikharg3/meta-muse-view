@@ -227,18 +227,46 @@ the portal's own order — login on, access held, a visible campaign reached, on
 last 30 days (the range the portal opens on), signed in — with the fix next to the first failure
 and a _Preview as them_ button; a row whose check finds nothing to show carries a warning.
 
-**Roles.** Every account is an **Admin** or a **User** (Base44's own role), shown in the Role
-column and changed from it, with a confirmation; nobody can change their own. Admin opens this
-console, which takes two things: the Base44 `admin` role (`staff` checks it) and an approved admin
-row on the VPS (`requireAdmin`). The `app-users` function keeps them together — it calls
-`setConsoleAdmin` as the acting admin first (the role rules from `roleChangeError`, an
-`console.role` audit entry; promoting provisions and approves the row, demoting makes it a
-`member`), then sets the Base44 role. The VPS row is also MetaConsole's, so an admin here is an
-admin there, and removing one removes both. An Admin whose VPS row is missing or unapproved (made
-admin in the Base44 dashboard directly) carries a warning and a one-click _Approve_.
+**Roles.** Every account is a **Super admin**, an **Admin** or a **Member**, shown in the Role
+column and changed from it, with a confirmation; nobody can change their own.
+
+| role        | Base44 role | VPS `users` row        | can                                                       |
+| ----------- | ----------- | ---------------------- | --------------------------------------------------------- |
+| Member      | `user`      | none, or `member`      | the portal: only the clients, brands and campaigns given  |
+| Admin       | `admin`     | `admin`, approved      | this console, except anything a super admin restricted    |
+| Super admin | `admin`     | `superadmin`, approved | everything, including restricting and making super admins |
+
+The console takes both halves: the Base44 `admin` role (`staff` checks it) and an approved admin
+or superadmin row on the VPS (`requireAdmin`). The `app-users` function keeps them together — it
+calls `setConsoleRole` as the acting admin first (the rules from `roleChangeError`: a super admin
+is made or unmade only by a super admin; a `console.role` audit entry; making an admin provisions
+and approves the row), then sets the Base44 role. The VPS row is also MetaConsole's, so the role
+here is the role there: a super admin here is a MetaConsole superadmin (finance, password
+resets). An Admin whose VPS row is missing or unapproved (made admin in the Base44 dashboard
+directly) carries a warning and a one-click _Approve_.
+
+**Restricting.** A super admin can restrict a whole client, one brand, or single campaigns
+(_Restrict_ on the client page, its brand rows and its campaign rows; `setRestriction`, table
+`console_restrictions`). For every admin who is not a super admin:
+
+- The console never shows it: `listBrands`, `listCampaigns`, `listCampaignPresentation`,
+  `listAccounts`, `listClientProjects` and the grants in `listPortalUsers` leave it out on the VPS
+  (`src/server/fns/console-restrictions.ts`), and a write touching it is refused. A login holding
+  restricted access shows "+N restricted" and can't be paused or deleted by them.
+- Their own portal login, and any "View as client" they open, leaves it out too
+  (`src/portal/restrictions.ts`, applied inside `portalScope`): a staff row that is not a
+  superadmin, or a Base44 admin with no staff row, is restricted.
+- They reach only the console's own ops (`ANALYTICS_CONSOLE_OPS` in `src/server/api/http.ts`):
+  the staff token behind this console is MetaConsole's too, and MetaConsole's own reads would show a
+  restricted client in full.
+
+The client's own members keep whatever they were given, and super admins see everything. All of
+this applies only to requests the DOT Analytics functions mark `X-Surface: analytics` (`staff`,
+`staff-stream`, `app-users`); **MetaConsole is unaffected** — an admin there still sees every
+client. A campaign on an account two clients share stays visible through the unrestricted client.
 
 `app-users` (`base44-portal/functions/app-users/entry.ts`) is admin-only, reads accounts with the
-service role, and asks the VPS (`listUsers` / `setConsoleAdmin`, `X-Actor-Email` = the caller)
+service role, and asks the VPS (`listUsers` / `setConsoleRole`, `X-Actor-Email` = the caller)
 before it reads or changes anything, so it refuses exactly whom `staff` refuses.
 
 Steps 2 and 3 are optional — names and commission both have defaults that work. If the client's
