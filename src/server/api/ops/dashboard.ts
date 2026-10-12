@@ -15,6 +15,10 @@ import {
   searchEntities,
 } from "@/server/fns/dashboard";
 import { fetchAdVideo } from "@/server/fns/ad-video";
+import {
+  withoutWithheldAccounts,
+  withoutWithheldCampaigns,
+} from "@/server/fns/console-restrictions";
 import { effectiveAccountIds, getClientRow } from "@/sync/jobs/clients";
 import { defineOp, scalarString } from "../registry";
 import { rangeSpec } from "../schemas";
@@ -32,11 +36,16 @@ import { rangeSpec } from "../schemas";
  * the equivalent floor.
  */
 
+/**
+ * `listAccounts` and `listCampaigns` are also the DOT Analytics admin console's entity lists, so
+ * there they leave out what a super admin restricted from the caller. Everywhere else — MetaConsole
+ * — the filter is a no-op (`withheldForCaller` answers null off the analytics surface).
+ */
 export const listAccounts = defineOp({
   name: "listAccounts",
   mode: "read",
   input: rangeSpec,
-  handler: (spec) => fetchAccounts(resolveWindow(spec)),
+  handler: async (spec) => withoutWithheldAccounts(await fetchAccounts(resolveWindow(spec))),
 });
 
 export const getOverview = defineOp({
@@ -50,7 +59,8 @@ export const listCampaigns = defineOp({
   name: "listCampaigns",
   mode: "read",
   input: rangeSpec,
-  handler: (spec) => fetchCampaigns(resolveWindow(spec)),
+  handler: async (spec) =>
+    withoutWithheldCampaigns(await fetchCampaigns(resolveWindow(spec)), (c) => c.id),
 });
 
 export const getAccount = defineOp({

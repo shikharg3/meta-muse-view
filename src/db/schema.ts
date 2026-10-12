@@ -1341,3 +1341,35 @@ export const portalReportSchedules = pgTable(
   },
   (t) => [index("portal_report_schedules_user_idx").on(t.portalUserId)],
 );
+
+/**
+ * What a super admin has withheld from the other admins of the DOT Analytics admin console: a whole
+ * client (`kind = 'client'`, a `brands.id`), one Brand (`'brand'`, a group's global id
+ * `<owner>:<key>`), or a single campaign (`'campaign'`). A campaign is withheld when it, its Brand
+ * or its client is.
+ *
+ * Only the analytics surface reads this: its admin console (`src/server/fns/console-restrictions.ts`,
+ * applied to requests the Base44 `staff` function marks `X-Surface: analytics`) and the portal
+ * logins of staff who are not superadmins (`src/portal/restrictions.ts`). MetaConsole is
+ * deliberately unaffected. Super admins — `users.role = 'superadmin'` — see everything, and a
+ * client's own members keep whatever they were granted.
+ *
+ * No FK on `target_id`, like `portal_grants`: a restriction left behind by a deleted client simply
+ * matches nothing. Applied as additive DDL on `meta`:
+ *   CREATE TABLE IF NOT EXISTS console_restrictions (
+ *     kind text NOT NULL CHECK (kind IN ('client', 'brand', 'campaign')),
+ *     target_id text NOT NULL,
+ *     created_by text,
+ *     created_at timestamptz NOT NULL DEFAULT now(),
+ *     PRIMARY KEY (kind, target_id));
+ */
+export const consoleRestrictions = pgTable(
+  "console_restrictions",
+  {
+    kind: text("kind").notNull(), // "client" | "brand" | "campaign"
+    targetId: text("target_id").notNull(),
+    createdBy: text("created_by"), // the super admin's email
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.kind, t.targetId] })],
+);

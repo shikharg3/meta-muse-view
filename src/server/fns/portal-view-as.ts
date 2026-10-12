@@ -1,11 +1,22 @@
 import { z } from "zod";
 import { runAsActor } from "@/lib/auth/actor";
 import { authFailure } from "@/lib/auth/errors";
+import { isSuperadmin } from "@/lib/auth/roles";
+import { currentSurface } from "@/lib/auth/surface";
 import { runAsPortalActor } from "@/portal/context";
+import { runHidingRestricted } from "@/portal/restrictions";
 import { resolvePortalActor } from "@/portal/scope";
 import { handlePortalChat } from "@/server/agent/portal/turn";
 import { audit, requireAdmin } from "@/server/fns/auth";
 import type { Op } from "@/server/api/registry";
+
+/**
+ * A preview from the DOT Analytics console by an admin who is not a superadmin shows the client
+ * WITHOUT what a super admin restricted — otherwise "View as client" would be the way round every
+ * restriction. MetaConsole's previews (no surface) are unaffected, as everything there is.
+ */
+const previewing = <T>(viewerRole: string, fn: () => Promise<T>): Promise<T> =>
+  currentSurface() === "analytics" && !isSuperadmin(viewerRole) ? runHidingRestricted(fn) : fn();
 
 /**
  * What the portal transport would have answered, carried inside the staff op's `data`.
@@ -50,7 +61,7 @@ export async function runPortalOpAs(
   op: Pick<Op, "name" | "mode" | "run"> | null,
   data: unknown,
 ): Promise<PortalAnswer> {
-  await requireAdmin();
+  const viewer = await requireAdmin();
   if (!op) return refuse("unknown_op", "Only client-facing portal ops can be viewed as a client.");
   if (op.name === "portalBootstrap") await audit("portal.view_as", email);
   if (op.mode === "write") await audit("portal.view_as.write", `${email}: ${op.name}`);
@@ -67,7 +78,9 @@ export async function runPortalOpAs(
   }
 
   try {
-    const result = await runAsActor(null, () => runAsPortalActor(actor, () => op.run(data)));
+    const result = await previewing(viewer.role, () =>
+      runAsActor(null, () => runAsPortalActor(actor, () => op.run(data))),
+    );
     return { ok: true, data: result ?? null };
   } catch (e) {
     if (e instanceof z.ZodError) return refuse("invalid_input", `Invalid input for "${op.name}".`);
@@ -99,9 +112,9 @@ const previewTarget = z.object({ email: z.string().email() });
  * preview" from "this client has no such access" without a second envelope.
  */
 export async function streamPortalChatAs(raw: unknown): Promise<Response> {
-  let adminId: string;
+  let admin: { id: string; role: string };
   try {
-    adminId = (await requireAdmin()).id;
+    admin = await requireAdmin();
   } catch (e) {
     const auth = authFailure(e);
     if (!auth) throw e;
@@ -147,5 +160,5 @@ export async function streamPortalChatAs(raw: unknown): Promise<Response> {
     );
   }
 
-  return handlePortalChat(actor, raw, adminId);
+  return previewing(admin.role, () => handlePortalChat(actor, raw, admin.id));
 }

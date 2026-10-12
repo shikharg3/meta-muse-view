@@ -15,6 +15,7 @@ import {
   type DefaultCommissionPeriod,
   type DefaultRateLookup,
 } from "@/portal/markup";
+import { restrictedUnder, restrictionsFor, type Restrictions } from "@/portal/restrictions";
 
 /**
  * Who is asking, and exactly what they may see.
@@ -47,6 +48,12 @@ export interface PortalActor {
   email: string;
   name: string | null;
   status: string;
+  /**
+   * The Base44 role the portal proxy asserted for this request (`X-Actor-App-Role`), when there was
+   * a request. Never an authority: it only decides whether restricted items are withheld from an
+   * app admin who has no staff row (`restrictionsFor`), so a wrong value can only hide more.
+   */
+  appRole?: string | null;
 }
 
 /** One brand as the portal presents it, with the accounts and client it resolves through. */
@@ -251,7 +258,12 @@ export async function portalScope(actor: PortalActor): Promise<PortalScope> {
   }
   if (toResolve.size === 0) return EMPTY_SCOPE(actor);
 
-  return brandScope(actor, [...toResolve], { wholeBrands, groups, campaigns });
+  return brandScope(
+    actor,
+    [...toResolve],
+    { wholeBrands, groups, campaigns },
+    await restrictionsFor(actor),
+  );
 }
 
 /** How much of a brand a caller may see, when the brand itself was not granted outright. */
@@ -298,6 +310,8 @@ async function brandScope(
   actor: PortalActor,
   brandIds: string[],
   narrowing: GrantNarrowing,
+  /** What a super admin withheld from this caller (`restrictionsFor`); null = nothing. */
+  withheld: Restrictions | null = null,
 ): Promise<PortalScope> {
   if (brandIds.length === 0) return EMPTY_SCOPE(actor);
 
@@ -400,7 +414,10 @@ async function brandScope(
         const pageId = projectOfAcct.get(c.accountId);
         const g = pageId === undefined ? undefined : groupOfPage.get(pageId);
         return { id: c.id, group: g, groupId: g && groupId(b.clientId, g.key) };
-      });
+      })
+      // Before grants and claims, so a withheld campaign leaves no trace downstream: no brand, no
+      // group, no client entry is ever built from it.
+      .filter((c) => !withheld || !restrictedUnder(withheld, b.id, c.groupId, c.id));
     const wanted = new Set(visibleUnderGrants(b.id, ownedCampaigns, narrowing));
     if (wanted.size === 0) continue;
 

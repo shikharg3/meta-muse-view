@@ -10,7 +10,9 @@ import { secrets } from "base44:runtime";
  *   else — no `portal_users` row, so the console never saw them. Listed here, an account with no
  *   portal login shows as "Pending: waiting for access".
  * - **Their role.** `admin` is what lets the `staff` function through, so it is half of what opens
- *   the console. The other half is an approved admin row on the VPS (`requireAdmin`).
+ *   the console. The other half is an approved admin or superadmin row on the VPS
+ *   (`requireAdmin`), and that row is also what makes an admin a SUPER admin. The console shows
+ *   three roles — Super admin, Admin, Member — and `setRole` takes one of them.
  *
  * Reading accounts takes the service role (Base44 lists users only from backend functions), so the
  * caller is gated twice, exactly like `staff`: the Base44 `admin` role here, then the VPS decides —
@@ -19,18 +21,25 @@ import { secrets } from "base44:runtime";
  *
  *   list    → `listUsers` (requireAdmin; also gives each address's staff role/status), then the
  *             Base44 accounts.
- *   setRole → `setConsoleAdmin` (requireAdmin, the role rules, the audit entry), then the Base44
- *             role. In that order, so a refusal changes nothing, and a Base44 failure after the
- *             VPS agreed leaves the console still closed to them (both halves are needed).
+ *   setRole → `setConsoleRole` (requireAdmin, the role rules — a super admin only by a super admin —
+ *             and the audit entry), then the Base44 role: `admin` for a super admin or admin,
+ *             `user` for a member. In that order, so a refusal changes nothing, and a Base44 failure
+ *             after the VPS agreed leaves the console still closed to them (both halves are needed).
+ *
+ * Every VPS call carries `X-Surface: analytics`, like `staff`'s.
  */
 
-type Role = "admin" | "user";
+/** Base44's own two roles. */
+type AppRole = "admin" | "user";
+/** The console's three, as `setRole` takes them. */
+type ConsoleRole = "superadmin" | "admin" | "member";
+const CONSOLE_ROLES: readonly ConsoleRole[] = ["superadmin", "admin", "member"];
 
 interface Account {
   id: string;
   email: string;
   name: string | null;
-  role: Role;
+  role: AppRole;
   createdAt: string | null;
   /** Has confirmed the address (Base44's emailed code). */
   verified: boolean;
@@ -68,6 +77,7 @@ async function vps(base: string, token: string, actor: string, op: string, data:
       authorization: `Bearer ${token}`,
       "content-type": "application/json",
       "x-actor-email": actor,
+      "x-surface": "analytics",
     },
     body: JSON.stringify({ op, data }),
     signal: AbortSignal.timeout(30_000),
@@ -157,9 +167,9 @@ export default async function (req: Request): Promise<Response> {
 
   if (body.action === "setRole") {
     const email = typeof body.email === "string" ? lower(body.email) : "";
-    const role = body.role === "admin" || body.role === "user" ? body.role : null;
+    const role = CONSOLE_ROLES.find((r) => r === body.role) ?? null;
     if (!EMAIL.test(email) || !role)
-      return fail(400, "bad_request", "Send an email and a role of admin or user.");
+      return fail(400, "bad_request", "Send an email and a role of superadmin, admin or member.");
     if (email === actor) return fail(409, "own_role", "You can't change your own role.");
 
     // Before anything changes: there must be an account to give the role to.
@@ -169,17 +179,15 @@ export default async function (req: Request): Promise<Response> {
     if (!account)
       return fail(404, "no_account", "They need to sign up before they can be given a role.");
 
-    const verdict = await vps(base, token, actor, "setConsoleAdmin", {
-      email,
-      admin: role === "admin",
-    });
+    const verdict = await vps(base, token, actor, "setConsoleRole", { email, role });
     if (!verdict.body || verdict.body.ok !== true) return relay(verdict.status, verdict.body);
     const outcome = verdict.body.data as { ok?: boolean; error?: string } | null;
     if (!outcome?.ok) return fail(409, "refused", outcome?.error ?? "The role change was refused.");
 
+    const appRole: AppRole = role === "member" ? "user" : "admin";
     try {
-      if (account.role !== role)
-        await client.asServiceRole.entities.User.update(account.id, { role });
+      if (account.role !== appRole)
+        await client.asServiceRole.entities.User.update(account.id, { role: appRole });
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       console.error(`[app-users] role ${role} for ${email} failed after the VPS agreed:`, message);

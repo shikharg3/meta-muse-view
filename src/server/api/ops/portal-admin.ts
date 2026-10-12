@@ -1,8 +1,23 @@
 import { z } from "zod";
+import { groupId } from "@/portal/brand-accounts";
+import { RESTRICTION_KINDS, type RestrictionKind } from "@/portal/restrictions";
+import {
+  assertNotWithheld,
+  fetchConsoleBrands,
+  fetchRestrictions,
+  grantById,
+  grantsOfUser,
+  refuseIfWithheld,
+  rowMoveTargets,
+  updateRestriction,
+  withoutWithheldGrants,
+  withoutWithheldPresentation,
+  withoutWithheldProjects,
+  type GrantLike,
+} from "@/server/fns/console-restrictions";
 import {
   addPortalGrant,
   createPortalUser,
-  fetchBrands,
   fetchClientProjects,
   fetchCampaignCommission,
   fetchDefaultCommission,
@@ -63,21 +78,36 @@ const campaignId = z.object({ campaignId: z.string().min(1) });
 /** Ad-account ids are `act_<digits>` everywhere; anything else can never join to a campaign. */
 const accountId = z.string().regex(/^act_\d+$/, "Expected an act_<digits> ad account id");
 
+/** A Client's default or a Brand's rate, as the grant it would correspond to. */
+const commissionTarget = (t: {
+  kind: "brand" | "group";
+  targetId: string;
+  brandId?: string;
+}): GrantLike =>
+  t.kind === "brand"
+    ? { scope: "brand", targetId: t.targetId }
+    : { scope: "group", targetId: t.targetId, parentId: t.brandId ?? null };
 // ── Projects
 
 export const listClientProjects = defineOp({
   name: staffName("listClientProjects"),
   mode: "read",
   input: z.object({ clientId: z.string().min(1) }),
-  handler: (input) => fetchClientProjects(input.clientId),
+  handler: async (input) =>
+    withoutWithheldProjects(input.clientId, await fetchClientProjects(input.clientId)),
 });
 
 // ── Brands
 
+/**
+ * Every client with its Brands and campaign counts. In the DOT Analytics console, without what a
+ * super admin restricted from a caller who is not one (`src/server/fns/console-restrictions.ts`);
+ * every op below that reads or writes a client, Brand or campaign applies the same rule.
+ */
 export const listBrands = defineOp({
   name: staffName("listBrands"),
   mode: "read",
-  handler: () => fetchBrands(),
+  handler: () => fetchConsoleBrands(),
 });
 
 export const saveBrand = defineOp({
@@ -103,14 +133,17 @@ export const saveBrand = defineOp({
     pageName: z.string().nullable().optional(),
     pageAvatarUrl: z.string().nullable().optional(),
   }),
-  handler: (input) => upsertBrand(input),
+  handler: async (input) =>
+    (await refuseIfWithheld(() => (input.id ? [{ scope: "brand", targetId: input.id }] : []))) ??
+    upsertBrand(input),
 });
 
 export const deleteBrand = defineOp({
   name: staffName("deleteBrand"),
   mode: "write",
   input: idOnly,
-  handler: (input) => removeBrand(input),
+  handler: async (input) =>
+    (await refuseIfWithheld(() => [{ scope: "brand", targetId: input.id }])) ?? removeBrand(input),
 });
 
 /**
@@ -129,7 +162,10 @@ export const saveBrandGroup = defineOp({
     pageName: z.string().nullable().optional(),
     pageAvatarUrl: z.string().nullable().optional(),
   }),
-  handler: (input) => upsertBrandGroup(input),
+  handler: async (input) =>
+    (await refuseIfWithheld(() => [
+      { scope: "group", targetId: groupId(input.clientId, input.groupKey) },
+    ])) ?? upsertBrandGroup(input),
 });
 
 /**
@@ -144,7 +180,9 @@ export const setProjectGroupOp = defineOp({
     groupKey: z.string().min(1).nullable().optional(),
     newGroupName: z.string().optional(),
   }),
-  handler: (input) => setProjectGroup(input),
+  handler: async (input) =>
+    (await refuseIfWithheld(() => rowMoveTargets(input.pageId, input.groupKey))) ??
+    setProjectGroup(input),
 });
 
 /**
@@ -155,7 +193,9 @@ export const setBrandAccounts = defineOp({
   name: staffName("setBrandAccounts"),
   mode: "write",
   input: brandId.extend({ accountIds: z.array(accountId) }),
-  handler: (input) => replaceBrandAccounts(input),
+  handler: async (input) =>
+    (await refuseIfWithheld(() => [{ scope: "brand", targetId: input.brandId }])) ??
+    replaceBrandAccounts(input),
 });
 
 // ── Campaign presentation
@@ -169,14 +209,16 @@ export const listCampaignPresentation = defineOp({
     .object({ campaignIds: z.array(z.string().min(1)).optional() })
     .optional()
     .default({}),
-  handler: (input) => fetchCampaignPresentation(input),
+  handler: async (input) => withoutWithheldPresentation(await fetchCampaignPresentation(input)),
 });
 
 export const saveCampaignPresentation = defineOp({
   name: staffName("saveCampaignPresentation"),
   mode: "write",
   input: campaignId.extend({ alias: z.string().nullable(), hidden: z.boolean() }),
-  handler: (input) => upsertCampaignPresentation(input),
+  handler: async (input) =>
+    (await refuseIfWithheld(() => [{ scope: "campaign", targetId: input.campaignId }])) ??
+    upsertCampaignPresentation(input),
 });
 
 /**
@@ -200,7 +242,10 @@ export const saveCampaignPresentationBulk = defineOp({
       )
       .max(1000),
   }),
-  handler: (input) => bulkCampaignPresentation(input),
+  handler: async (input) =>
+    (await refuseIfWithheld(() =>
+      input.items.map((i) => ({ scope: "campaign", targetId: i.campaignId })),
+    )) ?? bulkCampaignPresentation(input),
 });
 
 // ── Commission
@@ -251,7 +296,10 @@ export const listDefaultCommission = defineOp({
   name: staffName("listDefaultCommission"),
   mode: "read",
   input: z.discriminatedUnion("kind", [clientDefault, brandRate]),
-  handler: (input) => fetchDefaultCommission(input),
+  handler: async (input) => {
+    await assertNotWithheld([commissionTarget(input)]);
+    return fetchDefaultCommission(input);
+  },
 });
 
 export const saveDefaultCommission = defineOp({
@@ -261,7 +309,8 @@ export const saveDefaultCommission = defineOp({
     clientDefault.extend(defaultEntry),
     brandRate.extend(defaultEntry),
   ]),
-  handler: (input) => upsertDefaultCommission(input),
+  handler: async (input) =>
+    (await refuseIfWithheld(() => [commissionTarget(input)])) ?? upsertDefaultCommission(input),
 });
 
 export const deleteDefaultCommission = defineOp({
@@ -272,7 +321,8 @@ export const deleteDefaultCommission = defineOp({
     targetId: z.string().min(1),
     fromDate: ymd,
   }),
-  handler: (input) => removeDefaultCommission(input),
+  handler: async (input) =>
+    (await refuseIfWithheld(() => [commissionTarget(input)])) ?? removeDefaultCommission(input),
 });
 
 // ── Portal users and access
@@ -280,7 +330,7 @@ export const deleteDefaultCommission = defineOp({
 export const listPortalUsers = defineOp({
   name: staffName("listPortalUsers"),
   mode: "read",
-  handler: () => fetchPortalUsers(),
+  handler: async () => withoutWithheldGrants(await fetchPortalUsers()),
 });
 
 /** What a grant points at; `parentId` is the brand a `group` grant is held through. */
@@ -299,28 +349,31 @@ export const invitePortalUser = defineOp({
     name: nullableText,
     grants: z.array(grantTarget).max(100).optional(),
   }),
-  handler: (input) => createPortalUser(input),
+  handler: async (input) =>
+    (await refuseIfWithheld(() => input.grants ?? [])) ?? createPortalUser(input),
 });
 
 export const setPortalUserStatus = defineOp({
   name: staffName("setPortalUserStatus"),
   mode: "write",
   input: idOnly.extend({ status: z.enum(["pending", "approved", "rejected"]) }),
-  handler: (input) => updatePortalUserStatus(input),
+  handler: async (input) =>
+    (await refuseIfWithheld(() => grantsOfUser(input.id))) ?? updatePortalUserStatus(input),
 });
 
 export const deletePortalUser = defineOp({
   name: staffName("deletePortalUser"),
   mode: "write",
   input: idOnly,
-  handler: (input) => removePortalUser(input),
+  handler: async (input) =>
+    (await refuseIfWithheld(() => grantsOfUser(input.id))) ?? removePortalUser(input),
 });
 
 export const grantPortalAccess = defineOp({
   name: staffName("grantPortalAccess"),
   mode: "write",
   input: grantTarget.extend({ portalUserId: z.string().min(1) }),
-  handler: (input) => addPortalGrant(input),
+  handler: async (input) => (await refuseIfWithheld(() => [input])) ?? addPortalGrant(input),
 });
 
 /** Takes the grant's own id, which `listPortalUsers` returns — the `(user, scope, target)` triple
@@ -329,7 +382,32 @@ export const revokePortalAccess = defineOp({
   name: staffName("revokePortalAccess"),
   mode: "write",
   input: idOnly,
-  handler: (input) => removePortalGrant(input),
+  handler: async (input) =>
+    (await refuseIfWithheld(() => grantById(input.id))) ?? removePortalGrant(input),
+});
+
+// ── Super-admin restrictions
+
+/**
+ * What is restricted, for the console to mark it — and, through `canRestrict`, whether the caller
+ * is a super admin. An admin gets empty lists.
+ */
+export const listRestrictions = defineOp({
+  name: staffName("listRestrictions"),
+  mode: "read",
+  handler: () => fetchRestrictions(),
+});
+
+/** Restrict a client (`brands.id`), a Brand (`<owner>:<key>`) or a campaign, or lift it. */
+export const setRestriction = defineOp({
+  name: staffName("setRestriction"),
+  mode: "write",
+  input: z.object({
+    kind: z.enum(RESTRICTION_KINDS as [RestrictionKind, ...RestrictionKind[]]),
+    targetId: z.string().min(1),
+    restricted: z.boolean(),
+  }),
+  handler: (input) => updateRestriction(input),
 });
 
 // ── Viewing the portal as a client

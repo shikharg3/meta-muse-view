@@ -32,7 +32,7 @@ export default async function (req: Request): Promise<Response> {
   }
 
   // `auth.me()` throws rather than returning null — see the note in portal/entry.ts.
-  let user: { email?: string | null } | null = null;
+  let user: { email?: string | null; role?: string | null } | null = null;
   try {
     user = await createClientFromRequest(req).auth.me();
   } catch (e) {
@@ -57,6 +57,8 @@ export default async function (req: Request): Promise<Response> {
       "content-type": "application/json",
       accept: "application/x-ndjson",
       "x-actor-email": user.email,
+      // As in portal/entry.ts: only narrows what an app admin's own portal login sees.
+      "x-actor-app-role": user.role === "admin" ? "admin" : "user",
     },
     body: await req.text(),
   }).catch(() => null);

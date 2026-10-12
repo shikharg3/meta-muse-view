@@ -38,7 +38,7 @@ export default async function (req: Request): Promise<Response> {
   // `auth.me()` THROWS rather than returning null — no session, an expired token, and an
   // unpublished app all arrive here as a `Base44Error`. Uncaught it becomes a bare 500
   // "user worker threw an exception", which says nothing about which of those it was.
-  let user: { email?: string | null } | null = null;
+  let user: { email?: string | null; role?: string | null } | null = null;
   try {
     user = await createClientFromRequest(req).auth.me();
   } catch (e) {
@@ -85,6 +85,9 @@ export default async function (req: Request): Promise<Response> {
         authorization: `Bearer ${token}`,
         "content-type": "application/json",
         "x-actor-email": user.email,
+        // Only ever narrows what they see: an app admin's own portal login loses what a super admin
+        // restricted (`src/portal/restrictions.ts`). Never an authority on the VPS.
+        "x-actor-app-role": user.role === "admin" ? "admin" : "user",
       },
       body: JSON.stringify({ op: body.op, data: body.data }),
       signal: abort,

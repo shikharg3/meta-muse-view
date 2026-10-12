@@ -67,13 +67,18 @@ export default async function (req: Request): Promise<Response> {
       "content-type": "application/json",
       accept: "application/x-ndjson",
       "x-actor-email": user.email,
+      // As in staff/entry.ts: previews from this console follow its restrictions.
+      "x-surface": "analytics",
     },
     body: await req.text(),
   }).catch(() => null);
 
   if (!upstream) {
     return Response.json(
-      { ok: false, error: { code: "upstream_unreachable", message: "The VPS API did not respond." } },
+      {
+        ok: false,
+        error: { code: "upstream_unreachable", message: "The VPS API did not respond." },
+      },
       { status: 504 },
     );
   }

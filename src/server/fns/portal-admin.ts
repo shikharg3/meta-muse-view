@@ -236,6 +236,24 @@ export interface BrandAdminView {
  */
 export async function fetchBrands(): Promise<BrandAdminView[]> {
   await requireAdmin();
+  return (await resolveBrands()).map((r) => r.view);
+}
+
+/** One client as `fetchBrands` resolves it, with the campaign ids behind its two counts. */
+export interface ResolvedBrand {
+  view: BrandAdminView;
+  /** Every campaign this client owns on its accounts (`campaignCount`). */
+  campaignIds: string[];
+  /** Those not hidden from clients (`visibleCampaignCount`). */
+  shownCampaignIds: string[];
+}
+
+/**
+ * `fetchBrands` without the admin check, keeping the campaign lists its counts came from — what the
+ * analytics console needs to withhold a restricted client, Brand or campaign and recount the rest
+ * (`src/server/fns/console-restrictions.ts`). Callers check the caller themselves.
+ */
+export async function resolveBrands(): Promise<ResolvedBrand[]> {
   const [brandRows, clientRows, overrideRows, hiddenRows, commissions] = await Promise.all([
     db.select().from(schema.brands),
     db
@@ -297,7 +315,7 @@ export async function fetchBrands(): Promise<BrandAdminView[]> {
   }
 
   const views = await Promise.all(
-    resolved.map(async ({ brand: b, client, accountIds }): Promise<BrandAdminView> => {
+    resolved.map(async ({ brand: b, client, accountIds }): Promise<ResolvedBrand> => {
       const owned = accountIds.length === 0 ? [] : await ownedCampaignIds(b.clientId, accountIds);
       const ownedSet = owned === null ? null : new Set(owned);
       const isOwned = (id: string) => ownedSet === null || ownedSet.has(id);
@@ -363,31 +381,37 @@ export async function fetchBrands(): Promise<BrandAdminView[]> {
         });
       }
 
+      const shown = ids.filter((id) => !hidden.has(id));
       return {
-        id: b.id,
-        clientId: b.clientId,
-        clientName: client?.name ?? b.clientId,
-        name: b.name,
-        pageName: b.pageName,
-        pageAvatarUrl: b.pageAvatarUrl,
-        commissionTimeline: effectiveTimeline(
-          { brand: commissions.brand.get(b.id) },
-          PORTAL_DEFAULT_COMMISSION,
-        ),
-        accountIds,
-        projectIds: selection,
-        groups,
-        projectCount: all.length,
-        selectedProjectCount: covered.length,
-        campaignCount: ids.length,
-        visibleCampaignCount: ids.filter((id) => !hidden.has(id)).length,
-        createdAt: b.createdAt.toISOString(),
+        view: {
+          id: b.id,
+          clientId: b.clientId,
+          clientName: client?.name ?? b.clientId,
+          name: b.name,
+          pageName: b.pageName,
+          pageAvatarUrl: b.pageAvatarUrl,
+          commissionTimeline: effectiveTimeline(
+            { brand: commissions.brand.get(b.id) },
+            PORTAL_DEFAULT_COMMISSION,
+          ),
+          accountIds,
+          projectIds: selection,
+          groups,
+          projectCount: all.length,
+          selectedProjectCount: covered.length,
+          campaignCount: ids.length,
+          visibleCampaignCount: shown.length,
+          createdAt: b.createdAt.toISOString(),
+        },
+        campaignIds: ids,
+        shownCampaignIds: shown,
       };
     }),
   );
 
   return views.sort(
-    (a, b) => a.clientName.localeCompare(b.clientName) || a.name.localeCompare(b.name),
+    (a, b) =>
+      a.view.clientName.localeCompare(b.view.clientName) || a.view.name.localeCompare(b.view.name),
   );
 }
 
@@ -539,6 +563,24 @@ async function ownerGroups(clientId: string): Promise<OwnerBoard | null> {
     projects,
     groups: projectGroups(projects, inputs.overrides.get(clientId), groupNames(inputs, clientId)),
   };
+}
+
+/**
+ * The owner whose board lists `pageId`, and the Brand (global group id) that row is in now — or
+ * null when no board lists it. For checking a row move against restrictions before it happens.
+ */
+export async function boardRowGroup(
+  pageId: string,
+): Promise<{ ownerId: string; groupId: string } | null> {
+  const owners = await db
+    .select({ id: schema.clients.id, raw: schema.clients.raw })
+    .from(schema.clients)
+    .where(sql`${schema.clients.raw} @> ${JSON.stringify([{ pageId }])}::jsonb`);
+  const owner = owners.find((c) => clientProjects(c.raw).some((p) => p.pageId === pageId));
+  if (!owner) return null;
+  const board = await ownerGroups(owner.id);
+  const g = board?.groups.find((x) => x.projects.some((p) => p.pageId === pageId));
+  return g ? { ownerId: owner.id, groupId: groupId(owner.id, g.key) } : null;
 }
 
 export interface SaveBrandGroupInput {

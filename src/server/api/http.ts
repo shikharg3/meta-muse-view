@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { runAsActor } from "@/lib/auth/actor";
+import { runOnSurface, surfaceOf } from "@/lib/auth/surface";
 import { authFailure } from "@/lib/auth/errors";
 import { provisionFederatedUser, toPublicUser, type PublicUser } from "@/lib/auth/users";
 import { env } from "@/lib/env";
@@ -55,6 +56,45 @@ const VIEW_AS_CHAT_STREAM_PATH = `${PREFIX}viewPortalAs/chat/stream`;
  */
 const REPORT_SCHEDULES_CLAIM_PATH = `${PREFIX}report-schedules/claim`;
 const REPORT_SCHEDULES_SETTLE_PATH = `${PREFIX}report-schedules/settle`;
+
+/**
+ * Every op the DOT Analytics admin console calls, through its `staff` and `app-users` functions.
+ * An admin there who is not a superadmin reaches these and nothing else: the staff token behind
+ * that console is MetaConsole's too, and MetaConsole's own reads (overview, finance, client pages)
+ * would show a restricted client in full. Superadmins are not limited. A screen that starts calling
+ * a new op must add it here, or it answers "No such op" for admins.
+ */
+const ANALYTICS_CONSOLE_OPS: ReadonlySet<string> = new Set([
+  // reads
+  "getSyncStatus",
+  "listAccounts",
+  "listBrands",
+  "listCampaignPresentation",
+  "listCampaigns",
+  "listClientProjects",
+  "listClients",
+  "listDefaultCommission",
+  "listPortalUsers",
+  "listRestrictions",
+  "listUsers",
+  "viewPortalAs",
+  // writes
+  "deleteBrand",
+  "deleteDefaultCommission",
+  "deletePortalUser",
+  "grantPortalAccess",
+  "invitePortalUser",
+  "revokePortalAccess",
+  "saveBrand",
+  "saveBrandGroup",
+  "saveCampaignPresentation",
+  "saveDefaultCommission",
+  "setBrandAccounts",
+  "setConsoleRole",
+  "setPortalUserStatus",
+  "setProjectGroup",
+  "setRestriction",
+]);
 
 const envelope = z.object({ op: z.string().min(1).optional(), data: z.unknown().optional() });
 
@@ -188,6 +228,8 @@ async function handlePortalRequest(request: Request, url: URL): Promise<Response
     console.error("[portal] actor lookup failed", e);
     return fail(503, "internal", "Could not resolve the caller — the database is unreachable.");
   }
+  // The proxy's Base44 role, for restrictions only (see `PortalActor.appRole`).
+  if (actor) actor = { ...actor, appRole: request.headers.get("x-actor-app-role") };
   // Says nothing about whether the address exists: the portal shows its own "no access yet"
   // screen, and confirming which emails are customers of the agency is not this endpoint's job.
   if (!actor) {
@@ -335,9 +377,15 @@ export async function handleApiRequest(request: Request): Promise<Response | nul
   if (!actor) {
     return fail(401, "no_actor", "Missing X-Actor-Email — the proxy must identify the caller.");
   }
+  // The DOT Analytics admin console (`X-Surface: analytics`, set by its own functions): an admin
+  // there who is not a superadmin gets that console's ops and the preview stream, nothing more, and
+  // every op runs on the surface so restricted items stay out of what it returns.
+  const surface = surfaceOf(request);
+  const consoleLimited = surface === "analytics" && actor.role !== "superadmin";
 
   if (url.pathname === CHAT_STREAM_PATH) {
     if (request.method !== "POST") return fail(405, "method_not_allowed", "POST only.");
+    if (consoleLimited) return fail(404, "unknown_op", "No such route.");
     return handleChatStream(request, actor);
   }
 
@@ -355,7 +403,7 @@ export async function handleApiRequest(request: Request): Promise<Response | nul
       return fail(400, "bad_request", "Body must be JSON.");
     }
     try {
-      return await runAsActor(actor, () => streamPortalChatAs(raw));
+      return await runAsActor(actor, () => runOnSurface(surface, () => streamPortalChatAs(raw)));
     } catch (e) {
       return errorResponse("viewPortalAs/chat/stream", e);
     }
@@ -388,7 +436,7 @@ export async function handleApiRequest(request: Request): Promise<Response | nul
   if (!name)
     return fail(400, "bad_request", "Missing op name — POST to /api/v1/<op> or send {op}.");
 
-  const op = lookupOp(name);
+  const op = consoleLimited && !ANALYTICS_CONSOLE_OPS.has(name) ? undefined : lookupOp(name);
   if (!op) return fail(404, "unknown_op", `No such op: "${name}".`);
 
   if (actor.status !== "approved" && !PENDING_ALLOWED[name]) {
@@ -402,7 +450,7 @@ export async function handleApiRequest(request: Request): Promise<Response | nul
   }
 
   try {
-    const data = await runAsActor(actor, () => op.run(body.data));
+    const data = await runAsActor(actor, () => runOnSurface(surface, () => op.run(body.data)));
     return Response.json({ ok: true, data: data ?? null });
   } catch (e) {
     return errorResponse(name, e);

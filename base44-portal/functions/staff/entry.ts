@@ -106,6 +106,9 @@ export default async function (req: Request): Promise<Response> {
         authorization: `Bearer ${token}`,
         "content-type": "application/json",
         "x-actor-email": user.email,
+        // Set here, never by the browser: the VPS applies this console's own rules on it — what a
+        // super admin restricted, and which ops a non-super admin may call. MetaConsole sends none.
+        "x-surface": "analytics",
       },
       body: JSON.stringify({ op: body.op, data: body.data }),
       signal: abort,

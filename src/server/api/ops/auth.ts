@@ -5,7 +5,7 @@ import {
   listUsersForAdmin,
   removeUser,
   resetUserPassword,
-  updateConsoleAdmin,
+  updateConsoleRole,
   updateUserRole,
   updateUserStatus,
 } from "@/server/fns/auth";
@@ -60,14 +60,14 @@ export const deleteUser = defineOp({
 });
 
 /**
- * Make an address an agency admin, or take that away — for the DOT Analytics admin console, whose
- * `app-users` Base44 function calls this before it changes the Base44 role. See the delegate.
+ * Give an address a DOT Analytics role — super admin, admin or member — for that admin console,
+ * whose `app-users` Base44 function calls this before it changes the Base44 role. See the delegate.
  */
-export const setConsoleAdmin = defineOp({
-  name: "setConsoleAdmin",
+export const setConsoleRole = defineOp({
+  name: "setConsoleRole",
   mode: "write",
-  input: z.object({ email: z.string().email(), admin: z.boolean() }),
-  handler: (input) => updateConsoleAdmin(input.email, input.admin),
+  input: z.object({ email: z.string().email(), role: z.enum(["superadmin", "admin", "member"]) }),
+  handler: (input) => updateConsoleRole(input.email, input.role),
 });
 
 export const resetPassword = defineOp({
