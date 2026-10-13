@@ -415,6 +415,26 @@ The workflow was created through the Base44 Apps API (`POST /api/apps/{app}/work
 definition is mirrored in `base44-portal/workflows/send-scheduled-reports.jsonc`. Runs:
 `base44 workflows runs --app-id 6a91757327c7555d5f5a8f91`.
 
+## Tooltips
+
+Both ends use one component, `src/components/Hint.jsx` in the sandbox: `Hint` puts a tooltip on an
+existing control (`wrap` for a button that can be disabled), `InfoHint` adds an info icon beside a
+label or column header and also opens on tap. One `TooltipProvider` in `App.jsx` sets the delay.
+
+- **Copy:** one short sentence, sentence case, no full stop, about 80 characters. Say what the
+  thing does or means for the viewer.
+- **Metrics are defined once:** each `METRIC_CATALOG` entry in `src/lib/metrics.js` carries its
+  `hint`, and `metricHint(key)` serves every table, tile, chart and picker. Change a definition
+  there, never at a call site.
+- **Client portal:** the same rule as everything else a customer receives. No commission, markup,
+  margin, internal tools or other clients. Commission wording lives only in the admin console.
+- **Shared shapes:** `Tag`, `ConfirmAction`, `MultiFilter`, `SortTH`, `ChartCard`, `ChartSelect`,
+  `MetricCard`, `ReportField` and `SectionHeader` take a `hint` prop. `LOGIN_STATES[state].hint`
+  and `ROLES[role].tip` in `src/lib/portalPeople.js` are the state and role tooltips.
+- **Radix trigger caveat:** a tooltip trigger merges its props into the child, which turns a
+  function `className` (such as `NavLink`'s) into a string. Put the `Hint` on a wrapper or an
+  inner element instead.
+
 ## Pushing a change
 
 Writing the file into the sandbox **is** the deploy (auto-committed ~5s). Never run `base44 deploy`,
