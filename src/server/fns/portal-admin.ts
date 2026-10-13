@@ -214,7 +214,14 @@ export interface BrandAdminView {
   projectCount: number;
   /** How many of those this brand covers. Equal to `projectCount` when it follows the client. */
   selectedProjectCount: number;
-  /** Campaigns this brand's client owns on those accounts. */
+  /**
+   * The campaigns this client actually gets on those accounts, by the ownership rule
+   * (`ownedCampaignIds`: a campaign assigned to a client in MetaConsole, then brand names, then
+   * the account). A shared account's other campaigns are not here, so the console must list a
+   * client's campaigns from this, never by joining campaigns to `accountIds`.
+   */
+  campaignIds: string[];
+  /** `campaignIds.length`. */
   campaignCount: number;
   /** How many of those a client can see: every one not hidden (names default to Meta's own). */
   visibleCampaignCount: number;
@@ -239,12 +246,10 @@ export async function fetchBrands(): Promise<BrandAdminView[]> {
   return (await resolveBrands()).map((r) => r.view);
 }
 
-/** One client as `fetchBrands` resolves it, with the campaign ids behind its two counts. */
+/** One client as `fetchBrands` resolves it, with the campaign ids behind its visible count. */
 export interface ResolvedBrand {
   view: BrandAdminView;
-  /** Every campaign this client owns on its accounts (`campaignCount`). */
-  campaignIds: string[];
-  /** Those not hidden from clients (`visibleCampaignCount`). */
+  /** `view.campaignIds` not hidden from clients (`visibleCampaignCount`). */
   shownCampaignIds: string[];
 }
 
@@ -399,11 +404,11 @@ export async function resolveBrands(): Promise<ResolvedBrand[]> {
           groups,
           projectCount: all.length,
           selectedProjectCount: covered.length,
+          campaignIds: ids,
           campaignCount: ids.length,
           visibleCampaignCount: shown.length,
           createdAt: b.createdAt.toISOString(),
         },
-        campaignIds: ids,
         shownCampaignIds: shown,
       };
     }),

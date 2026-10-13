@@ -61,7 +61,7 @@ export function withheldFrom(rules: Restrictions, clients: readonly ResolvedBran
     const whole = rules.clients.has(c.view.id);
     for (const a of c.view.accountIds) (whole ? lostAccounts : keptAccounts).add(a);
     const groupOf = groupsOf(c);
-    for (const id of c.campaignIds) {
+    for (const id of c.view.campaignIds) {
       covered.add(id);
       if (!restrictedUnder(rules, c.view.id, groupOf.get(id), id)) reachable.add(id);
     }
@@ -114,6 +114,7 @@ export async function withheldForCaller(
 function trimBrand(rules: Restrictions, b: ResolvedBrand): BrandAdminView {
   const groupOf = groupsOf(b);
   const keep = (id: string) => !restrictedUnder(rules, b.view.id, groupOf.get(id), id);
+  const campaignIds = b.view.campaignIds.filter(keep);
   return {
     ...b.view,
     groups: b.view.groups
@@ -123,7 +124,8 @@ function trimBrand(rules: Restrictions, b: ResolvedBrand): BrandAdminView {
         campaignIds: g.campaignIds.filter(keep),
         projects: g.projects.map((p) => ({ ...p, campaignIds: p.campaignIds.filter(keep) })),
       })),
-    campaignCount: b.campaignIds.filter(keep).length,
+    campaignIds,
+    campaignCount: campaignIds.length,
     visibleCampaignCount: b.shownCampaignIds.filter(keep).length,
   };
 }
