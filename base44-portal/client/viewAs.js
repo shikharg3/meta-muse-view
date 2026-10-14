@@ -14,6 +14,26 @@ import { base44 } from '@/api/base44Client';
  */
 const KEY = 'admin.viewAs';
 
+/**
+ * The one listener told just before this module takes the page away — a preview starting or
+ * ending (`{ kind: 'start', email }`, `{ kind: 'exit' }`) or a sign-out (`{ kind: 'signOut' }`) —
+ * while the page can still send something. `@/lib/analytics` records the step there. Registered
+ * rather than imported: the tracker reads `getViewAs()`, so an import back would be a cycle.
+ */
+let leaving = null;
+
+export function onLeave(listener) {
+  leaving = listener;
+}
+
+function announce(change) {
+  try {
+    leaving?.(change);
+  } catch {
+    /* analytics never stops a navigation */
+  }
+}
+
 /** `{ email, label, from }` while previewing, else null. */
 export function getViewAs() {
   try {
@@ -24,9 +44,14 @@ export function getViewAs() {
   }
 }
 
-/** Open the portal as `email`. `label` is what the banner calls them; Exit returns to this page. */
+/**
+ * Open the portal as `email`. `label` is what the banner calls them; Exit returns to this page.
+ * Announced before the preview is stored, so whatever the tracker sends now still goes out as the
+ * admin's own.
+ */
 export function startViewAs({ email, label }) {
   const from = window.location.pathname + window.location.search;
+  announce({ kind: 'start', email });
   window.sessionStorage.setItem(KEY, JSON.stringify({ email, label: label || email, from }));
   window.location.assign('/');
 }
@@ -34,6 +59,7 @@ export function startViewAs({ email, label }) {
 /** Leave the preview, back to `to` or to where it was started from. */
 export function endViewAs(to) {
   const from = getViewAs()?.from;
+  announce({ kind: 'exit' });
   clearViewAs();
   window.location.assign(to || from || '/admin/users');
 }
@@ -58,6 +84,7 @@ const AI_THREADS = 'portal.ai.';
  * and without the AI Intelligence threads, which sessionStorage would otherwise keep for them.
  */
 export function signOut() {
+  announce({ kind: 'signOut' });
   clearViewAs();
   try {
     const store = window.sessionStorage;

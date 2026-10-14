@@ -19,13 +19,17 @@ import { clearViewAs, getViewAs } from "@/lib/viewAs";
  * instead (see `callPortalAs`), and assistant turns through `staff-stream`.
  */
 
-/** Thrown when a call could not be completed — not signed in, no access, bad input, upstream down. */
+/**
+ * Thrown when a call could not be completed — not signed in, no access, bad input, upstream down.
+ * `status` is the HTTP status the answer came with (0 when none did).
+ */
 export class PortalError extends Error {
-  constructor(op, info) {
+  constructor(op, info, status = 0) {
     super(info.message);
     this.name = "PortalError";
     this.op = op;
     this.info = info;
+    this.status = status;
   }
 }
 
@@ -42,23 +46,48 @@ function readError(raw, op, status) {
   return { code: "unreachable", message: `"${op}" failed (${status}).` };
 }
 
-/** Call a portal op. Resolves to the op's `data`, or throws `PortalError`. */
-export async function callPortal(op, data) {
-  const viewAs = getViewAs();
-  if (viewAs) return callPortalAs(viewAs.email, op, data);
+/** What a request that never got an answer failed with. */
+const thrownCode = (e) => (e?.name === "TimeoutError" ? "timeout" : "network");
 
-  const res = await base44.functions.fetch("/portal", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ op, data }),
-  });
+/**
+ * Tell the product analytics about a call that failed in transit — no answer, an answer that is
+ * not the envelope, or a 5xx — never about a refusal the UI handles. Imported lazily because the
+ * tracker sends its own batches through `callPortal`.
+ */
+function reportFailure(op, code, status) {
+  import("@/lib/analytics").then(
+    (analytics) => analytics.trackApiFailure(op, code, status),
+    () => {},
+  );
+}
+
+/**
+ * Call a portal op. Resolves to the op's `data`, or throws `PortalError`. `keepalive` lets the
+ * request outlive the page — the analytics tracker's last batch as a tab closes or reloads.
+ */
+export async function callPortal(op, data, { keepalive = false } = {}) {
+  const viewAs = getViewAs();
+  if (viewAs) return callPortalAs(viewAs.email, op, data, keepalive);
+
+  let res;
+  try {
+    res = await base44.functions.fetch("/portal", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ op, data }),
+      keepalive,
+    });
+  } catch (e) {
+    reportFailure(op, thrownCode(e), 0);
+    throw e;
+  }
 
   const body = await res.json().catch(() => null);
-  if (body && typeof body === "object" && "ok" in body) {
-    if (body.ok === true) return body.data;
-    throw new PortalError(op, readError(body.error, op, res.status));
-  }
-  throw new PortalError(op, readError(null, op, res.status));
+  const enveloped = body && typeof body === "object" && "ok" in body;
+  if (enveloped && body.ok === true) return body.data;
+  const info = readError(enveloped ? body.error : null, op, res.status);
+  if (!enveloped || res.status >= 500) reportFailure(op, info.code, res.status);
+  throw new PortalError(op, info, res.status);
 }
 
 /** Staff-side refusals: the caller is not (or no longer) an approved agency admin. */
@@ -76,27 +105,31 @@ const STAFF_REFUSALS = ["forbidden", "unauthorized", "not_approved"];
  * A staff refusal ends the preview rather than surfacing as the client's state: it is about the
  * caller, not the client, and after a reload the caller sees their own portal.
  */
-async function callPortalAs(email, op, data) {
+async function callPortalAs(email, op, data, keepalive) {
   const { callStaff, StaffError } = await import("@/api/staff");
   let answer;
   try {
-    answer = await callStaff("viewPortalAs", { email, op, data });
+    answer = await callStaff("viewPortalAs", { email, op, data }, { keepalive });
   } catch (e) {
     if (e instanceof StaffError && STAFF_REFUSALS.includes(e.info.code)) {
       clearViewAs();
-      throw new PortalError(op, {
-        code: "view_as_refused",
-        message: `Viewing as a client needs an approved agency admin login. ${e.info.message} Reload to see your own portal.`,
-      });
+      throw new PortalError(
+        op,
+        {
+          code: "view_as_refused",
+          message: `Viewing as a client needs an approved agency admin login. ${e.info.message} Reload to see your own portal.`,
+        },
+        e.status,
+      );
     }
-    if (e instanceof StaffError) throw new PortalError(op, e.info);
+    if (e instanceof StaffError) throw new PortalError(op, e.info, e.status);
     throw e;
   }
   if (answer && typeof answer === "object" && "ok" in answer) {
     if (answer.ok === true) return answer.data;
-    throw new PortalError(op, readError(answer.error, op, 200));
+    throw new PortalError(op, readError(answer.error, op, 200), 200);
   }
-  throw new PortalError(op, readError(null, op, 200));
+  throw new PortalError(op, readError(null, op, 200), 200);
 }
 
 /**
@@ -133,24 +166,36 @@ export function isNoAccess(err) {
  */
 export async function streamPortalChat({ brandId, messages, signal, onEvent }) {
   const viewAs = getViewAs();
-  const res = await base44.functions.fetch(viewAs ? "/staff-stream" : "/portal-stream", {
-    method: "POST",
-    headers: { "content-type": "application/json", accept: "application/x-ndjson" },
-    body: JSON.stringify(viewAs ? { email: viewAs.email, brandId, messages } : { brandId, messages }),
-    signal,
-  });
+  let res;
+  try {
+    res = await base44.functions.fetch(viewAs ? "/staff-stream" : "/portal-stream", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/x-ndjson" },
+      body: JSON.stringify(viewAs ? { email: viewAs.email, brandId, messages } : { brandId, messages }),
+      signal,
+    });
+  } catch (e) {
+    if (!signal?.aborted) reportFailure("portalChat", thrownCode(e), 0);
+    throw e;
+  }
 
   if (!res.ok || !res.body) {
     const body = await res.json().catch(() => null);
     const info = readError(body && typeof body === "object" ? body.error : null, "portalChat", res.status);
+    const enveloped = body && typeof body === "object" && "ok" in body;
+    if (!enveloped || res.status >= 500) reportFailure("portalChat", info.code, res.status);
     if (viewAs && STAFF_REFUSALS.includes(info.code)) {
       clearViewAs();
-      throw new PortalError("portalChat", {
-        code: "view_as_refused",
-        message: `Viewing as a client needs an approved agency admin login. ${info.message} Reload to see your own portal.`,
-      });
+      throw new PortalError(
+        "portalChat",
+        {
+          code: "view_as_refused",
+          message: `Viewing as a client needs an approved agency admin login. ${info.message} Reload to see your own portal.`,
+        },
+        res.status,
+      );
     }
-    throw new PortalError("portalChat", info);
+    throw new PortalError("portalChat", info, res.status);
   }
 
   const reader = res.body.getReader();
@@ -182,6 +227,10 @@ export async function streamPortalChat({ brandId, messages, signal, onEvent }) {
       }
     }
     flush(buffer + decoder.decode());
+  } catch (e) {
+    // The connection dropped mid-answer; a Stop the customer pressed is not a failure.
+    if (!signal?.aborted) reportFailure("portalChat", "stream_interrupted", res.status);
+    throw e;
   } finally {
     reader.releaseLock();
   }
