@@ -7,6 +7,7 @@ import { runAsPortalActor } from "@/portal/context";
 import { runHidingRestricted } from "@/portal/restrictions";
 import { resolvePortalActor } from "@/portal/scope";
 import { handlePortalChat } from "@/server/agent/portal/turn";
+import { PORTAL_TRACK_OP } from "@/server/fns/app-events";
 import { audit, requireAdmin } from "@/server/fns/auth";
 import type { Op } from "@/server/api/registry";
 
@@ -55,6 +56,10 @@ const refuse = (code: string, message: string): PortalAnswer => ({
  *   and it repeats only when its cache expires, so it marks a session; auditing every chart would
  *   bury the log in page renders. A WRITE is the exception — saving or deleting a report template
  *   or schedule changes the client's own data — so each one is audited with the op's name.
+ * - **`portalTrack` is answered, not run.** Inside the preview the portal context is the CLIENT,
+ *   so the admin's clicks would be stored as the client's usage; the admin's tracker reports them
+ *   through `trackConsoleEvents` as the admin. Refused before the audit too: storing nothing is not
+ *   a write to the client's data. `{ accepted: 0 }` is the op's own answer shape.
  */
 export async function runPortalOpAs(
   email: string,
@@ -63,6 +68,7 @@ export async function runPortalOpAs(
 ): Promise<PortalAnswer> {
   const viewer = await requireAdmin();
   if (!op) return refuse("unknown_op", "Only client-facing portal ops can be viewed as a client.");
+  if (op.name === PORTAL_TRACK_OP) return { ok: true, data: { accepted: 0 } };
   if (op.name === "portalBootstrap") await audit("portal.view_as", email);
   if (op.mode === "write") await audit("portal.view_as.write", `${email}: ${op.name}`);
 

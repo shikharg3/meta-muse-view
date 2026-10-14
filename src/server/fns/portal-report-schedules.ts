@@ -12,6 +12,7 @@ import {
   type SchedulePeriod,
 } from "@/portal/report-schedule";
 import { portalScope, type PortalActor, type PortalScope } from "@/portal/scope";
+import { recordAppEvents } from "./app-events";
 import { buildRows } from "./portal-report";
 import { renderReportEmail } from "./portal-report-email";
 import { brandLabel, covers, reportCoverage } from "./portal-saved-reports";
@@ -225,7 +226,10 @@ export async function claimDueReports(
   return emails;
 }
 
-/** Record what `SendEmail` did with each claimed schedule's email. */
+/**
+ * Record what `SendEmail` did with each claimed schedule's email, and report each outcome to the
+ * product analytics (`report_email`), which is how the admin console counts scheduled sends.
+ */
 export async function settleReports(
   results: z.infer<typeof settleInput>["results"],
   now = new Date(),
@@ -253,6 +257,20 @@ export async function settleReports(
         ...(r.sent.length > 0 ? { lastSentAt: now } : {}),
       })
       .where(eq(S.id, r.scheduleId));
+    recordAppEvents([
+      {
+        occurredAt: now,
+        surface: "server",
+        source: "server",
+        name: "report_email",
+        actorKind: "system",
+        props: {
+          scheduleId: r.scheduleId,
+          status,
+          recipients: r.sent.length + r.failed.length,
+        },
+      },
+    ]);
     settled++;
   }
   return { settled };

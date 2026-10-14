@@ -39,8 +39,9 @@ import {
   upsertCampaignPresentation,
 } from "@/server/fns/portal-admin";
 import { runPortalOpAs } from "@/server/fns/portal-view-as";
-import { defineOp, isOp, type Op } from "../registry";
+import { CLIENT_OP_PREFIX, defineOp, isOp, staffName, type Op } from "../registry";
 import { idOnly, nullableText, ymd } from "../schemas";
+import * as appEventOps from "./app-events";
 import * as portalOps from "./portal";
 import * as portalCreativeOps from "./portal-creative";
 import * as portalReportOps from "./portal-report";
@@ -59,19 +60,6 @@ import * as portalReportOps from "./portal-report";
  * name, a rate within 0–100%) to the delegates, which answer with `{ok:false,error}` for the admin
  * screen to render inline; a schema minimum would replace that sentence with a parse failure.
  */
-
-/** The prefix `http.ts` treats as "client-reachable". Mirrored, not imported: importing the
- *  transport from an ops module would close the cycle `ops → http → ops`. */
-const CLIENT_OP_PREFIX = "portal";
-
-function staffName(name: string): string {
-  if (name.startsWith(CLIENT_OP_PREFIX)) {
-    throw new Error(
-      `Staff op "${name}" starts with "${CLIENT_OP_PREFIX}", which makes it callable with the portal token.`,
-    );
-  }
-  return name;
-}
 
 const brandId = z.object({ brandId: z.string().min(1) });
 const campaignId = z.object({ campaignId: z.string().min(1) });
@@ -421,7 +409,7 @@ export const setRestriction = defineOp({
  * in a new module fails the build here instead of being missing from the preview.
  */
 export const VIEW_AS_OPS: ReadonlyMap<string, Op> = new Map(
-  [portalOps, portalCreativeOps, portalReportOps]
+  [portalOps, portalCreativeOps, portalReportOps, appEventOps]
     .flatMap((m) => Object.values(m as Record<string, unknown>))
     .filter(isOp)
     .filter((o) => o.name.startsWith(CLIENT_OP_PREFIX))

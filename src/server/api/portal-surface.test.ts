@@ -36,6 +36,7 @@ const CLIENT_REACHABLE_OPS = [
   "portalReportTemplates",
   "portalSaveReportSchedule",
   "portalSaveReportTemplate",
+  "portalTrack",
 ] as const;
 
 test("the portal token reaches exactly the reviewed client-facing ops", () => {

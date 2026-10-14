@@ -7,7 +7,13 @@ import { provisionFederatedUser, toPublicUser, type PublicUser } from "@/lib/aut
 import { env } from "@/lib/env";
 import { handleChatStream } from "@/server/agent/stream";
 import { handlePortalChat } from "@/server/agent/portal/turn";
-import { streamPortalChatAs } from "@/server/fns/portal-view-as";
+import {
+  CONSOLE_TRACK_OP,
+  PORTAL_TRACK_OP,
+  recordApiCall,
+  type ApiCall,
+} from "@/server/fns/app-events";
+import { streamPortalChatAs, type PortalAnswer } from "@/server/fns/portal-view-as";
 import {
   claimDueReports,
   claimInput,
@@ -94,6 +100,8 @@ const ANALYTICS_CONSOLE_OPS: ReadonlySet<string> = new Set([
   "setPortalUserStatus",
   "setProjectGroup",
   "setRestriction",
+  // analytics: the console's own usage (`app_events`)
+  "trackConsoleEvents",
 ]);
 
 const envelope = z.object({ op: z.string().min(1).optional(), data: z.unknown().optional() });
@@ -117,11 +125,70 @@ type ErrorCode =
   | "forbidden"
   | "internal";
 
+/**
+ * The code of every refusal this transport sends, by response, so the `api_call` trace reports the
+ * envelope's `error.code` without reading back a body it has already handed off.
+ */
+const failureCodes = new WeakMap<Response, ErrorCode>();
+
 function fail(status: number, code: ErrorCode, message: string, extra?: unknown): Response {
-  return Response.json(
+  const response = Response.json(
     { ok: false, error: { code, message, ...(extra === undefined ? {} : { detail: extra }) } },
     { status },
   );
+  failureCodes.set(response, code);
+  return response;
+}
+
+/** What the transport knows about one op call before it is answered. */
+type CallTrace = Omit<ApiCall, "durationMs" | "ok" | "errorCode">;
+
+/**
+ * Record the `api_call` for an answered op and hand the response back untouched.
+ *
+ * Product analytics (`src/server/fns/app-events.ts`) for the DOT Analytics app: every op on the
+ * portal audience, and every staff op on the analytics surface. The write is queued, never awaited,
+ * so timing an op cannot slow or fail it. `ok` is the transport's verdict — an op that returns a
+ * domain `{ ok: false, error }` inside `data` was answered fine — except for the admin preview,
+ * whose `data` IS the portal envelope (`errorCode` passed in). Thrown failures arrive here as
+ * `errorResponse`'s envelopes, so a throw reads as `internal` (or its auth/input code). The two
+ * tracker ops are skipped: they are the analytics, and timing them would record it reporting itself.
+ */
+function traced(
+  response: Response,
+  startedAt: number,
+  trace: CallTrace | null,
+  errorCode: string | null = failureCodes.get(response) ?? null,
+): Response {
+  if (trace && trace.op !== PORTAL_TRACK_OP && trace.op !== CONSOLE_TRACK_OP) {
+    recordApiCall({
+      ...trace,
+      durationMs: performance.now() - startedAt,
+      ok: errorCode === null,
+      errorCode,
+    });
+  }
+  return response;
+}
+
+const previewInput = z.object({ email: z.string().email().max(254), op: z.string().min(1) });
+
+/**
+ * The trace of a staff op on the analytics surface. An admin previewing a client (`viewPortalAs`)
+ * is recorded as the portal op they ran, on the portal surface, naming the previewed login — so
+ * the portal's own timings include what admins saw — while the actor stays the admin.
+ */
+function consoleTrace(actor: PublicUser, name: string, input: unknown): CallTrace {
+  const staff = { actorKind: "staff", actorId: actor.id, actorEmail: actor.email } as const;
+  const preview = name === "viewPortalAs" ? previewInput.safeParse(input) : null;
+  return preview?.success
+    ? {
+        ...staff,
+        surface: "portal",
+        op: preview.data.op,
+        viewAsEmail: preview.data.email.toLowerCase(),
+      }
+    : { ...staff, surface: "console", op: name, viewAsEmail: null };
 }
 
 /**
@@ -203,7 +270,11 @@ const PORTAL_OP_PREFIX = "portal";
  *    staff check reached from portal code (`requireAdmin()`, `requireApproved()`) fails closed
  *    instead of reading a cookie that is not there. The portal actor lives in its own context.
  */
-async function handlePortalRequest(request: Request, url: URL): Promise<Response> {
+async function handlePortalRequest(
+  request: Request,
+  url: URL,
+  startedAt: number,
+): Promise<Response> {
   if (url.pathname === `${PREFIX}_ops` && request.method === "GET") {
     return Response.json({
       ok: true,
@@ -270,18 +341,26 @@ async function handlePortalRequest(request: Request, url: URL): Promise<Response
   if (!name) {
     return fail(400, "bad_request", "Missing op name — POST to /api/v1/<op> or send {op}.");
   }
+  const trace: CallTrace = {
+    surface: "portal",
+    actorKind: "client",
+    actorId: actor.id,
+    actorEmail: actor.email,
+    op: name,
+    viewAsEmail: null,
+  };
   // Checked before the lookup so a staff op reports the same "no such op" a typo does, rather than
   // confirming which internal operations exist.
   const op = name.startsWith(PORTAL_OP_PREFIX) ? lookupOp(name) : undefined;
-  if (!op) return fail(404, "unknown_op", `No such op: "${name}".`);
+  if (!op) return traced(fail(404, "unknown_op", `No such op: "${name}".`), startedAt, trace);
 
   void touchPortalActor(actor.id);
 
   try {
     const data = await runAsActor(null, () => runAsPortalActor(actor, () => op.run(body.data)));
-    return Response.json({ ok: true, data: data ?? null });
+    return traced(Response.json({ ok: true, data: data ?? null }), startedAt, trace);
   } catch (e) {
-    return errorResponse(name, e);
+    return traced(errorResponse(name, e), startedAt, trace);
   }
 }
 
@@ -312,6 +391,7 @@ async function handleReportSchedules(request: Request, claim: boolean): Promise<
  * 401s the rest, neither of which is a useful answer for a token-authenticated machine caller.
  */
 export async function handleApiRequest(request: Request): Promise<Response | null> {
+  const startedAt = performance.now();
   const url = new URL(request.url);
   if (!url.pathname.startsWith(PREFIX)) return null;
 
@@ -350,7 +430,7 @@ export async function handleApiRequest(request: Request): Promise<Response | nul
     return fail(401, "unauthorized", "Invalid or missing bearer token.");
   }
 
-  if (audience === "portal") return handlePortalRequest(request, url);
+  if (audience === "portal") return handlePortalRequest(request, url, startedAt);
 
   if (
     url.pathname === REPORT_SCHEDULES_CLAIM_PATH ||
@@ -436,23 +516,33 @@ export async function handleApiRequest(request: Request): Promise<Response | nul
   if (!name)
     return fail(400, "bad_request", "Missing op name — POST to /api/v1/<op> or send {op}.");
 
+  const trace = surface === "analytics" ? consoleTrace(actor, name, body.data) : null;
   const op = consoleLimited && !ANALYTICS_CONSOLE_OPS.has(name) ? undefined : lookupOp(name);
-  if (!op) return fail(404, "unknown_op", `No such op: "${name}".`);
+  if (!op) return traced(fail(404, "unknown_op", `No such op: "${name}".`), startedAt, trace);
 
   if (actor.status !== "approved" && !PENDING_ALLOWED[name]) {
-    return fail(
-      403,
-      "not_approved",
-      actor.status === "rejected"
-        ? "Your access to MetaConsole was declined."
-        : "Your account is waiting for an admin to approve it.",
+    return traced(
+      fail(
+        403,
+        "not_approved",
+        actor.status === "rejected"
+          ? "Your access to MetaConsole was declined."
+          : "Your account is waiting for an admin to approve it.",
+      ),
+      startedAt,
+      trace,
     );
   }
 
   try {
     const data = await runAsActor(actor, () => runOnSurface(surface, () => op.run(body.data)));
-    return Response.json({ ok: true, data: data ?? null });
+    const response = Response.json({ ok: true, data: data ?? null });
+    if (name !== "viewPortalAs") return traced(response, startedAt, trace);
+    // `viewPortalAs` answers its delegate's `PortalAnswer` — the portal envelope, whose refusal is
+    // the previewed op's error.
+    const answer = data as PortalAnswer;
+    return traced(response, startedAt, trace, answer.ok ? null : answer.error.code);
   } catch (e) {
-    return errorResponse(name, e);
+    return traced(errorResponse(name, e), startedAt, trace);
   }
 }

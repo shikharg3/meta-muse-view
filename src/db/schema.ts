@@ -1,4 +1,5 @@
 import {
+  bigserial,
   pgTable,
   text,
   bigint,
@@ -1372,4 +1373,78 @@ export const consoleRestrictions = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [primaryKey({ columns: [t.kind, t.targetId] })],
+);
+
+/**
+ * Product analytics for DOT Analytics — the client portal and its admin console — readable only by
+ * super admins (`src/server/fns/app-analytics-queries.ts`).
+ *
+ * One row per event, from two sources:
+ * - `source = 'client'`: the browser's tracker, batched through `portalTrack` (a client's own
+ *   events) or `trackConsoleEvents` (an admin's, including while previewing a client — then
+ *   `view_as_email` names the previewed login and the actor stays the admin).
+ * - `source = 'server'`: the API transport timing every op it answers (`name = 'api_call'`, `op`,
+ *   `duration_ms`, `ok`, `error_code`) and jobs reporting what they did (scheduled report emails).
+ *
+ * `actor_email` is denormalised so a deleted login's history still reads. `client_ids` are the
+ * `brands.id`s (console "clients") the portal was showing when the event happened. `props` holds
+ * the event's own small, validated fields (`src/server/fns/app-events.ts`). No FKs: an event
+ * outlives whatever it mentions. Old rows are pruned by age. Applied as additive DDL on `meta`:
+ *   CREATE TABLE IF NOT EXISTS app_events (
+ *     id bigserial PRIMARY KEY,
+ *     occurred_at timestamptz NOT NULL,
+ *     received_at timestamptz NOT NULL DEFAULT now(),
+ *     surface text NOT NULL,
+ *     source text NOT NULL,
+ *     name text NOT NULL,
+ *     actor_kind text NOT NULL,
+ *     actor_id text,
+ *     actor_email text,
+ *     view_as_email text,
+ *     session_id text,
+ *     path text,
+ *     op text,
+ *     client_ids text[] NOT NULL DEFAULT '{}',
+ *     duration_ms integer,
+ *     ok boolean,
+ *     error_code text,
+ *     props jsonb NOT NULL DEFAULT '{}'::jsonb);
+ *   CREATE INDEX IF NOT EXISTS app_events_occurred_idx ON app_events (occurred_at);
+ *   CREATE INDEX IF NOT EXISTS app_events_actor_idx ON app_events (actor_email, occurred_at);
+ *   CREATE INDEX IF NOT EXISTS app_events_name_idx ON app_events (name, occurred_at);
+ *   CREATE INDEX IF NOT EXISTS app_events_session_idx ON app_events (session_id);
+ */
+export const appEvents = pgTable(
+  "app_events",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull(),
+    receivedAt: timestamp("received_at", { withTimezone: true }).notNull().defaultNow(),
+    surface: text("surface").notNull(), // "portal" | "console" | "server"
+    source: text("source").notNull(), // "client" | "server"
+    name: text("name").notNull(), // event name, e.g. "page_view", "api_call", "report_generate"
+    actorKind: text("actor_kind").notNull(), // "client" (portal_users) | "staff" (users) | "system"
+    actorId: text("actor_id"), // portal_users.id or users.id
+    actorEmail: text("actor_email"), // lowercased
+    viewAsEmail: text("view_as_email"), // the portal login an admin was previewing
+    sessionId: text("session_id"), // browser tab session; null for server events
+    path: text("path"), // normalised route, e.g. "/campaigns/:id"
+    op: text("op"), // the API op, for "api_call"
+    clientIds: text("client_ids")
+      .array()
+      .notNull()
+      .default(sql`'{}'::text[]`),
+    durationMs: integer("duration_ms"),
+    ok: boolean("ok"),
+    errorCode: text("error_code"),
+    props: jsonb("props")
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+  },
+  (t) => [
+    index("app_events_occurred_idx").on(t.occurredAt),
+    index("app_events_actor_idx").on(t.actorEmail, t.occurredAt),
+    index("app_events_name_idx").on(t.name, t.occurredAt),
+    index("app_events_session_idx").on(t.sessionId),
+  ],
 );

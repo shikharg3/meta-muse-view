@@ -1,6 +1,8 @@
 import { isOp, type Op } from "../registry";
 import * as accountStatus from "./account-status";
 import * as activity from "./activity";
+import * as appAnalytics from "./app-analytics";
+import * as appEvents from "./app-events";
 import * as alerts from "./alerts";
 import * as auth from "./auth";
 import * as checkin from "./checkin";
@@ -35,6 +37,8 @@ import * as status from "./status";
 const MODULES: Record<string, unknown> = {
   accountStatus,
   activity,
+  appAnalytics,
+  appEvents,
   alerts,
   auth,
   checkin,

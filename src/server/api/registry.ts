@@ -72,6 +72,25 @@ export function isOp(value: unknown): value is Op {
   );
 }
 
+/** The prefix `http.ts` treats as "client-reachable". Mirrored, not imported: importing the
+ *  transport from the registry would close the cycle `ops → http → ops`. */
+export const CLIENT_OP_PREFIX = "portal";
+
+/**
+ * The name of a STAFF op, refused at module load when it starts with `portal` — the prefix alone
+ * makes an op addressable with the CLIENT token. Enforced where staff names are written rather than
+ * in a comment or a test, because the mistake is one keystroke and its consequence is a customer
+ * reaching an internal operation.
+ */
+export function staffName(name: string): string {
+  if (name.startsWith(CLIENT_OP_PREFIX)) {
+    throw new Error(
+      `Staff op "${name}" starts with "${CLIENT_OP_PREFIX}", which makes it callable with the portal token.`,
+    );
+  }
+  return name;
+}
+
 // ── Shared input schemas ───────────────────────────────────────────────────────────────────────
 
 /**
