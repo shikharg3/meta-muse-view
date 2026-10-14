@@ -435,6 +435,36 @@ label or column header and also opens on tap. One `TooltipProvider` in `App.jsx`
   function `className` (such as `NavLink`'s) into a string. Put the `Hint` on a wrapper or an
   inner element instead.
 
+## Product analytics (super admins only)
+
+_Admin console → Insights → Analytics_ (`/admin/analytics`) shows how both ends of DOT Analytics
+are used: who is active, sessions and engaged time, pages, every tracked action, the AI assistant
+(questions, cost, failures), reports and scheduled emails, API latency and errors, browser errors,
+page speed, devices, who is online now, and the admin audit trail. Only `users.role =
+'superadmin'` can read it: the seven `analytics*` ops call `requireSuperadmin()` and are not in
+`ANALYTICS_CONSOLE_OPS`, so an admin gets "No such op"; the nav item and page are hidden from them
+too.
+
+```
+browser tracker (src/lib/analytics.js) ──portalTrack / trackConsoleEvents──▶ app_events
+API transport (src/server/api/http.ts) ──api_call per op, buffered──────────▶ app_events
+settleReports ──report_email per scheduled send─────────────────────────────▶ app_events
+```
+
+- **Events** (`app_events`, DDL in `src/db/schema.ts`): one row each, written in buffered
+  multi-row inserts off the request path (`src/server/fns/app-events.ts`). The tracker batches
+  (25 events, 60 s, or the tab hiding) because every flush is one backend-function call.
+- **Who is who:** a client's events go through `portalTrack` as that login; an admin's — including
+  everything clicked while previewing a client — through `trackConsoleEvents` as the admin, with
+  `view_as_email` naming the preview. `portalTrack` refuses inside `viewPortalAs`.
+- **Internal traffic** (staff, previews, `@dotaudiences.com`, any address with a staff account) is
+  left out of client figures unless _Include internal_ is on.
+- **Privacy:** props carry counts, lengths and ids, never typed text; the AI questions shown are
+  the ones `portal_chat_turns` already stores.
+- **Retention:** 400 days, pruned once a day by the web process.
+- **Read side:** `src/server/fns/app-analytics-queries.ts` documents every definition (sessions,
+  engaged time, the funnel, how an AI turn maps to a client).
+
 ## Pushing a change
 
 Writing the file into the sandbox **is** the deploy (auto-committed ~5s). Never run `base44 deploy`,
