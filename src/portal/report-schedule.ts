@@ -1,6 +1,11 @@
 import { z } from "zod";
 import { addDays, isYmd, windowFromDates, type DateWindow } from "@/lib/range";
 import { isTimeZone, type LocalNow } from "@/lib/berlin-time";
+import {
+  knownColumnKeys,
+  MAX_REPORT_COLUMNS,
+  PORTAL_REPORT_BREAKDOWN_KEYS,
+} from "@/portal/report-columns";
 
 /**
  * Saved and scheduled portal reports: what a configuration may hold, and when a schedule runs.
@@ -10,25 +15,6 @@ import { isTimeZone, type LocalNow } from "@/lib/berlin-time";
  * functions, each handing in the wall clock it read.
  */
 
-/** The builder's column keys — `METRIC_CATALOG` in the portal's `src/lib/metrics.js`. */
-export const REPORT_COLUMNS = [
-  "spend",
-  "impressions",
-  "clicks",
-  "ctr",
-  "cpc",
-  "cpm",
-  "reach",
-  "conversions",
-  "revenue",
-  "roas",
-  "registrations",
-  "deposits",
-  "costPerConv",
-  "convRate",
-] as const;
-export type ReportColumn = (typeof REPORT_COLUMNS)[number];
-
 const ids = (max: number) => z.array(z.string().min(1).max(200)).max(max);
 
 /**
@@ -36,15 +22,18 @@ const ids = (max: number) => z.array(z.string().min(1).max(200)).max(max);
  *
  * Brand and campaign ids are FILTERS over the caller's scope, exactly as `portalReport` reads
  * them — never a lookup — so a stored id the owner has since lost simply contributes nothing.
+ * Columns are catalog keys (`@/portal/report-columns`): an unknown one is dropped rather than
+ * failing the whole configuration, so a template saved before a column was retired still loads.
  */
 export const reportConfig = z.object({
   brandIds: ids(100).min(1, "Pick at least one brand."),
   campaignIds: ids(500).default([]),
   columns: z
-    .array(z.enum(REPORT_COLUMNS))
-    .min(1, "Pick at least one column.")
-    .max(REPORT_COLUMNS.length),
-  breakdown: z.enum(["total", "campaign"]),
+    .array(z.string().max(100))
+    .max(MAX_REPORT_COLUMNS)
+    .transform(knownColumnKeys)
+    .refine((keys) => keys.length > 0, "Pick at least one column."),
+  breakdown: z.enum(PORTAL_REPORT_BREAKDOWN_KEYS),
   granularity: z.enum(["range", "day", "week"]),
 });
 export type ReportConfig = z.infer<typeof reportConfig>;

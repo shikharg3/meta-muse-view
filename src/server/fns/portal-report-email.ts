@@ -1,17 +1,18 @@
 import { fmtCurrency, fmtNumber } from "@/lib/format";
 import { usd2 } from "@/portal/format";
-import type { ReportColumn, ReportConfig } from "@/portal/report-schedule";
-import type { PortalReport, PortalReportMetrics } from "./portal-report";
+import { portalColumn } from "@/portal/report-columns";
+import type { ReportConfig } from "@/portal/report-schedule";
+import type { PortalReport, PortalReportColumn } from "./portal-report";
 
 /**
  * A scheduled portal report as an email: the figures in a table, and a button to the same report
  * in the portal, where the CSV and PDF exports live.
  *
- * Rendered here rather than in the Base44 function that sends it: this is where the report is
- * typed, and the function then forwards finished HTML it neither builds nor parses. Every figure
- * is a field `buildRows` returned — client-facing, already marked up day by day — and the two
- * derived columns are the same arithmetic the portal's `withRatios` does, so the email and the
- * page show the same numbers for the same window.
+ * Rendered here rather than in the function that sends it: this is where the report is typed, and
+ * the function then forwards finished HTML it neither builds nor parses. Every figure is a cell
+ * `buildRows` returned — client-facing, already marked up day by day, derived on the server — and
+ * the table prints whatever columns and breakdown the report itself says it holds, so the email
+ * and the page show the same numbers for the same window.
  */
 
 const APP_NAME = "DOT Analytics";
@@ -21,34 +22,25 @@ export const EMAIL_ROW_LIMIT = 25;
 const esc = (s: string): string =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
-const finite = (n: number): number => (Number.isFinite(n) ? n : 0);
-const money0 = (n: number) => fmtCurrency(finite(n), "USD", 0);
-const count = (n: number) => fmtNumber(Math.round(finite(n)));
-const pct2 = (n: number) => `${finite(n).toFixed(2)}%`;
-
-/** Labels and formats match `METRIC_CATALOG` in the portal's `src/lib/metrics.js`. */
-const COLUMNS: Record<ReportColumn, { label: string; cell: (m: PortalReportMetrics) => string }> = {
-  spend: { label: "Spend", cell: (m) => money0(m.spend) },
-  impressions: { label: "Impressions", cell: (m) => count(m.impressions) },
-  clicks: { label: "Clicks", cell: (m) => count(m.clicks) },
-  ctr: { label: "CTR", cell: (m) => pct2(m.ctr) },
-  cpc: { label: "CPC", cell: (m) => usd2(finite(m.cpc)) },
-  cpm: { label: "CPM", cell: (m) => usd2(finite(m.cpm)) },
-  reach: { label: "Reach", cell: (m) => count(m.reach) },
-  conversions: { label: "Conversions", cell: (m) => count(m.conversions) },
-  revenue: { label: "Revenue", cell: (m) => money0(m.revenue) },
-  roas: { label: "ROAS", cell: (m) => `${finite(m.roas).toFixed(2)}x` },
-  registrations: { label: "Registrations", cell: (m) => count(m.registrations) },
-  deposits: { label: "Deposits", cell: (m) => count(m.deposits) },
-  costPerConv: {
-    label: "Cost / conv",
-    cell: (m) => usd2(m.conversions > 0 ? m.spend / m.conversions : 0),
-  },
-  convRate: {
-    label: "Conv. rate",
-    cell: (m) => pct2(m.clicks > 0 ? (m.conversions / m.clicks) * 100 : 0),
-  },
-};
+/**
+ * One cell as the portal shows it. "—" is a column the breakdown cannot supply. Money that is a
+ * sum (spend, revenue) prints in whole dollars; a cost per or an average, to the cent.
+ */
+function formatCell(col: PortalReportColumn, v: number | null): string {
+  if (v === null || !Number.isFinite(v)) return "—";
+  switch (col.kind) {
+    case "money":
+      return portalColumn(col.key)?.source.kind === "derived" ? usd2(v) : fmtCurrency(v, "USD", 0);
+    case "int":
+      return fmtNumber(Math.round(v));
+    case "pct":
+      return `${v.toFixed(2)}%`;
+    case "multiple":
+      return `${v.toFixed(2)}x`;
+    case "float":
+      return v.toFixed(2);
+  }
+}
 
 /** "2 Jun 2026" — the window is calendar dates, so it is formatted as one, in UTC. */
 const day = (ymd: string): string =>
@@ -87,15 +79,15 @@ const td = (s: string, align: "left" | "right", strong = false) =>
 
 export function renderReportEmail(input: ReportEmailInput): { subject: string; html: string } {
   const { config, report } = input;
-  const cols = config.columns.map((key) => COLUMNS[key]);
+  const cols = report.columns;
   const showPeriod = config.granularity !== "range";
   const dates = windowLabel(report.range.since, report.range.until);
   const subject = `${input.name} · ${dates}`;
 
   const head = [
-    th(config.breakdown === "campaign" ? "Campaign" : "Brand", "left"),
+    th(esc(report.dimension.label), "left"),
     ...(showPeriod ? [th("Period", "left")] : []),
-    ...cols.map((c) => th(c.label, "right")),
+    ...cols.map((c) => th(esc(c.label), "right")),
   ].join("");
 
   const shown = report.rows.slice(0, EMAIL_ROW_LIMIT);
@@ -105,7 +97,7 @@ export function renderReportEmail(input: ReportEmailInput): { subject: string; h
         `<tr>${[
           td(esc(r.label), "left"),
           ...(showPeriod ? [td(esc(r.period ?? ""), "left")] : []),
-          ...cols.map((c) => td(c.cell(r.metrics), "right")),
+          ...cols.map((c) => td(formatCell(c, r.metrics[c.key] ?? null), "right")),
         ].join("")}</tr>`,
     )
     .join("");
@@ -116,7 +108,7 @@ export function renderReportEmail(input: ReportEmailInput): { subject: string; h
     ? `<tr style="background:#f6f6fa">${[
         td("Total", "left", true),
         ...(showPeriod ? [td(esc(`${report.range.since} → ${report.range.until}`), "left")] : []),
-        ...cols.map((c) => td(c.cell(total), "right", true)),
+        ...cols.map((c) => td(formatCell(c, total[c.key] ?? null), "right", true)),
       ].join("")}</tr>`
     : "";
 
@@ -130,10 +122,17 @@ export function renderReportEmail(input: ReportEmailInput): { subject: string; h
       ? `<p style="margin:0 0 14px;font:13px/1.5 Arial,sans-serif;color:#6b6b80">Showing ${shown.length} of ${report.rows.length} rows. Open the report to see them all.</p>`
       : "";
 
+  // Caveats the report carries: columns this breakdown cannot supply ("—"), a row cap.
+  const notes = report.notes
+    .map(
+      (n) => `<p style="margin:0 0 8px;font:12px/1.5 Arial,sans-serif;color:#6b6b80">${esc(n)}</p>`,
+    )
+    .join("");
+
   const meta = [
     esc(input.brandLabel),
     `${esc(input.periodLabel)}: ${esc(dates)}`,
-    config.breakdown === "campaign" ? "By campaign" : "Total",
+    report.dimension.key === "total" ? "Total" : `By ${esc(report.dimension.label.toLowerCase())}`,
     config.granularity === "day" ? "Daily" : config.granularity === "week" ? "Weekly" : null,
   ]
     .filter(Boolean)
@@ -148,6 +147,7 @@ export function renderReportEmail(input: ReportEmailInput): { subject: string; h
     `<p style="margin:0 0 20px;font:13px/1.5 Arial,sans-serif;color:#6b6b80">${meta}</p>`,
     table,
     more,
+    notes,
     `<p style="margin:20px 0"><a href="${esc(input.link)}" style="display:inline-block;padding:12px 22px;border-radius:8px;background:#2b1a6b;color:#ffffff;font:600 15px Arial,sans-serif;text-decoration:none">Open report</a></p>`,
     `<p style="margin:0 0 6px;font:12px/1.5 Arial,sans-serif;color:#8a8a9c">All money figures are in US dollars. Download the CSV or PDF from the report page.</p>`,
     `<p style="margin:0;font:12px/1.5 Arial,sans-serif;color:#8a8a9c">${esc(input.ownerName)} scheduled this report to arrive ${esc(input.cadence)}, and can change or stop it on the <a href="${esc(input.manageLink)}" style="color:#5b4bb7">Reports page</a>.</p>`,

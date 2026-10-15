@@ -1,5 +1,10 @@
 import { z } from "zod";
 import { resolveWindow } from "@/lib/range";
+import {
+  MAX_REPORT_COLUMNS,
+  PORTAL_REPORT_BREAKDOWN_KEYS,
+  PORTAL_REPORT_CATALOG,
+} from "@/portal/report-columns";
 import { reportConfig, scheduleInput, templateInput } from "@/portal/report-schedule";
 import { fetchPortalReport } from "@/server/fns/portal-report";
 import {
@@ -21,7 +26,8 @@ import { idOnly, rangeSpec } from "../schemas";
  * any op named `portal*` and nothing else), so its schema has NO markup input. Not "ignored if
  * sent" — absent, so there is no field a client could set, and none to read the agency's margin
  * back out of. `brandIds` and `campaignIds` are filters over the caller's resolved scope;
- * `breakdown` is the row axis and `granularity` the time axis, exactly as the builder reads them.
+ * `breakdown` is the row axis, `granularity` the time axis and `columns` the catalog keys to show
+ * (unknown keys are dropped; none left, or none sent, means the builder's defaults).
  */
 export const portalReport = defineOp({
   name: "portalReport",
@@ -29,10 +35,21 @@ export const portalReport = defineOp({
   input: rangeSpec.extend({
     brandIds: z.array(z.string()).optional(),
     campaignIds: z.array(z.string()).optional(),
-    breakdown: z.enum(["total", "campaign"]),
+    breakdown: z.enum(PORTAL_REPORT_BREAKDOWN_KEYS),
     granularity: z.enum(["range", "day", "week"]),
+    columns: z.array(z.string().max(100)).min(1).max(MAX_REPORT_COLUMNS).optional(),
   }),
   handler: (input) => fetchPortalReport(resolveWindow(input), input),
+});
+
+/**
+ * What the builder can offer: every breakdown and every column, with client-facing labels, groups
+ * and hints, and the default column set. Static and figure-free — the same for every caller.
+ */
+export const portalReportCatalog = defineOp({
+  name: "portalReportCatalog",
+  mode: "read",
+  handler: async () => PORTAL_REPORT_CATALOG,
 });
 
 /**

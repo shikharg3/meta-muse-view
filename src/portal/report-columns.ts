@@ -1,0 +1,563 @@
+import {
+  GROUP_LABELS,
+  metric,
+  type MetricGroup,
+  type MetricSource,
+  type ReportColumnKind,
+} from "@/lib/report-catalog";
+
+/**
+ * The client portal's report builder: which rows a report can be split into and which columns it
+ * can show.
+ *
+ * Client-safe on purpose (no database, no server imports): it is the vocabulary a client's saved
+ * templates and schedules are written in (`./report-schedule.ts`), the payload of the
+ * `portalReportCatalog` op, and the descriptor table `buildRows` resolves every cell through. One
+ * table for all three means a column the picker offers is, by construction, a column the server
+ * can compute and an email can print.
+ *
+ * Built on the internal catalog (`@/lib/report-catalog`) wherever the meaning matches — same
+ * sources, same ratios — with client-facing labels, groups and hints of its own. The fourteen
+ * keys the portal shipped with (`spend` … `convRate`) keep their keys and their portal meaning,
+ * because saved templates and schedules store them.
+ *
+ * Every cost and ratio is DERIVED at report time from the client-facing (marked-up) spend; no
+ * stored cost or rate is ever read. Catalog metrics deliberately NOT offered, and why:
+ *
+ * - `social_spend`, `marketing_messages_spend` — spend-like money beside the client's own spend
+ *   would let a client compare the two figures.
+ * - `purchases` — the Purchases family IS the portal's `deposits`. Its value and cost columns stay,
+ *   labelled "Deposit value" and "Cost per deposit".
+ * - `conversion_value` — the same omni_purchase value as the portal's `revenue` (the synced
+ *   `conversion_values` column is exactly that figure); the catalog's `roas` likewise IS the
+ *   portal's `roas`, so the portal key carries it.
+ * - `event_link_clicks`, `cost_per_link_clicks` — duplicates of `link_clicks` and
+ *   `cost_per_link_click`. In production the `link_click` action equals `inline_link_clicks` on
+ *   every campaign, ad set and ad row, so `link_clicks` reads the action — which the location,
+ *   audience and delivery breakdowns also carry — rather than the scalar, which they do not.
+ * - `value_link_clicks`, `value_post_engagements`, `value_video_views`,
+ *   `value_landing_page_views`, `value_messaging_conversations` — Meta attaches no value to these
+ *   actions (production `action_values` hold only lead, purchase and custom-pixel types), so the
+ *   columns could only ever read 0.
+ */
+
+export type ColumnKind = "int" | "money" | "pct" | "float" | "multiple";
+
+export interface CatalogColumn {
+  key: string;
+  label: string;
+  /** Display label of the picker group. */
+  group: string;
+  kind: ColumnKind;
+  hint: string;
+  /** False = only on the Brand/Campaign/Audience/Ad breakdowns: it needs a field breakdown rows lack. */
+  everywhere: boolean;
+}
+
+export interface CatalogBreakdown {
+  key: string;
+  label: string;
+  group: string;
+  hint: string;
+}
+
+/** A column with where its value comes from. Server-side only: the op strips `source`. */
+export interface PortalColumnDef extends CatalogColumn {
+  /** Derived dependencies name PORTAL column keys, never catalog-only ones. */
+  source: MetricSource;
+}
+
+/** A source that reads a row rather than other columns. */
+export type ColumnLeaf = Exclude<MetricSource, { kind: "derived" }>;
+
+// ── breakdowns ────────────────────────────────────────────────────────────────────────────────
+
+/** The row axis. Keys are stable API values: saved templates and schedules store them. */
+export const PORTAL_REPORT_BREAKDOWNS = [
+  { key: "total", label: "Brand", group: "Structure", hint: "One row per brand" },
+  { key: "campaign", label: "Campaign", group: "Structure", hint: "One row per campaign" },
+  {
+    key: "adset",
+    label: "Audience (ad set)",
+    group: "Structure",
+    hint: "One row per audience your campaigns target",
+  },
+  { key: "ad", label: "Ad", group: "Structure", hint: "One row per ad" },
+  { key: "age", label: "Age", group: "Audience", hint: "Split by the age of the people reached" },
+  {
+    key: "gender",
+    label: "Gender",
+    group: "Audience",
+    hint: "Split by the gender of the people reached",
+  },
+  {
+    key: "age_gender",
+    label: "Age & gender",
+    group: "Audience",
+    hint: "Split by age and gender together, like 25-34 · Women",
+  },
+  {
+    key: "country",
+    label: "Country",
+    group: "Location",
+    hint: "Split by the country people were in when they saw your ads",
+  },
+  { key: "region", label: "Region", group: "Location", hint: "Split by state or region" },
+  {
+    key: "platform",
+    label: "Platform",
+    group: "Delivery",
+    hint: "Split by app: Facebook, Instagram, Messenger and more",
+  },
+  {
+    key: "placement",
+    label: "Placement",
+    group: "Delivery",
+    hint: "Split by app, position and device, like Instagram · Reels · iPhone",
+  },
+  {
+    key: "device",
+    label: "Device",
+    group: "Delivery",
+    hint: "Split by mobile app, mobile web and desktop",
+  },
+  {
+    key: "hour",
+    label: "Hour of day",
+    group: "Time",
+    hint: "Split by the hour your ads were shown, in your ad account's time zone",
+  },
+] as const satisfies readonly CatalogBreakdown[];
+
+export type PortalReportBreakdown = (typeof PORTAL_REPORT_BREAKDOWNS)[number]["key"];
+
+/** `z.enum` needs a non-empty tuple. */
+export const PORTAL_REPORT_BREAKDOWN_KEYS = PORTAL_REPORT_BREAKDOWNS.map((b) => b.key) as [
+  PortalReportBreakdown,
+  ...PortalReportBreakdown[],
+];
+
+/** Brand, campaign, ad set and ad rows are whole `insights_daily` rows: every column exists there. */
+export const isStructureBreakdown = (b: PortalReportBreakdown): boolean =>
+  breakdownOf(b).group === "Structure";
+
+export function breakdownOf(key: PortalReportBreakdown): CatalogBreakdown {
+  return PORTAL_REPORT_BREAKDOWNS.find((b) => b.key === key) ?? PORTAL_REPORT_BREAKDOWNS[0];
+}
+
+// ── columns ───────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Fields a location, audience, delivery or time breakdown row carries as numbers. Its `actions` and
+ * `action_values` ride along too, so event, action and result sources are available everywhere.
+ */
+const BREAKDOWN_FIELDS: Record<string, true> = {
+  spend: true,
+  impressions: true,
+  clicks: true,
+  reach: true,
+  conversions: true,
+  conversion_values: true,
+};
+
+/**
+ * Counts of distinct people rather than events. A row takes, per entity in it (campaign, or ad
+ * set / ad on those breakdowns), that entity's LARGEST single day within the row, and sums those —
+ * the convention the Overview's Reach tile uses, so a report and the dashboard agree.
+ */
+const DEDUPED_FIELDS: Record<string, true> = {
+  reach: true,
+  unique_clicks: true,
+  full_view_reach: true,
+  unique_inline_link_clicks: true,
+  unique_outbound_clicks: true,
+  unique_video_view_15_sec: true,
+};
+
+export const isDedupedField = (field: string): boolean => DEDUPED_FIELDS[field] === true;
+
+const ratio = (num: string, den: string, scale = 1): MetricSource => ({
+  kind: "derived",
+  deps: [num, den],
+  fn: (v) => (v[den] ? (v[num] / v[den]) * scale : 0),
+});
+
+interface Overlay {
+  /** Required for keys the internal catalog does not have, or means differently. */
+  source?: MetricSource;
+  kind?: ColumnKind;
+  group?: MetricGroup;
+}
+
+/** [key, label, hint, overlay?] — catalog key unless the overlay supplies a source. */
+type Entry = [key: string, label: string, hint: string, overlay?: Overlay];
+
+/** Display order: picker groups in `GROUP_LABELS` order, the portal's own keys first in each. */
+const ENTRIES: Entry[] = [
+  // ---- delivery
+  ["spend", "Spend", "What was spent on your ads in this period"],
+  ["impressions", "Impressions", "How many times your ads were shown"],
+  ["reach", "Reach", "People who saw your ads at least once"],
+  ["cpm", "CPM", "Cost per 1,000 impressions"],
+  ["frequency", "Frequency", "Average number of times each person saw your ads"],
+  ["cpp", "Cost per 1,000 reached", "Cost to reach 1,000 people"],
+  ["full_view_impressions", "Full-view impressions", "Times your whole ad was on screen"],
+  ["full_view_reach", "Full-view reach", "People who saw your whole ad on screen"],
+
+  // ---- clicks & traffic
+  ["clicks", "Clicks", "Clicks on your ads"],
+  ["ctr", "CTR", "Click-through rate: clicks ÷ impressions"],
+  ["cpc", "CPC", "Cost per click: spend ÷ clicks"],
+  [
+    "link_clicks",
+    "Link clicks",
+    "Clicks on links that lead to your site or app",
+    { source: { kind: "event", family: "Link clicks", measure: "count" } },
+  ],
+  ["link_ctr", "Link CTR", "Link clicks ÷ impressions"],
+  ["unique_clicks", "Unique clicks", "People who clicked your ads"],
+  ["unique_ctr", "Unique CTR", "People who clicked ÷ impressions"],
+  ["unique_inline_link_clicks", "Unique link clicks", "People who clicked a link in your ads"],
+  [
+    "unique_outbound_clicks",
+    "Unique outbound clicks",
+    "People who clicked through to a site or app outside Meta",
+  ],
+  ["shop_clicks", "Shop clicks", "Clicks that opened your shop"],
+
+  // ---- engagement
+  [
+    "event_post_engagements",
+    "Post engagements",
+    "Reactions, comments, shares, clicks and video plays on your ads",
+    { group: "engagement" },
+  ],
+  [
+    "inline_post_engagement",
+    "Inline post engagements",
+    "Actions on your ads themselves, counted within a day of the click",
+  ],
+  [
+    "instagram_profile_visits",
+    "Instagram profile visits",
+    "Visits to your Instagram profile from your ads",
+  ],
+  [
+    "instagram_upcoming_event_reminders_set",
+    "Instagram event reminders",
+    "Reminders set for your upcoming event on Instagram",
+  ],
+
+  // ---- video
+  ["video_play_actions", "Video plays", "Times your video started playing"],
+  [
+    "event_video_views",
+    "3-second video views",
+    "Times your video played for at least 3 seconds",
+    { group: "video" },
+  ],
+  [
+    "video_continuous_2_sec_watched_actions",
+    "2-second continuous views",
+    "Times your video played for 2 seconds without a break",
+  ],
+  [
+    "video_6_sec_watched_actions",
+    "6-second views",
+    "Times your video played for at least 6 seconds",
+  ],
+  [
+    "video_15_sec_watched_actions",
+    "15-second views",
+    "Times your video played for at least 15 seconds",
+  ],
+  [
+    "unique_video_view_15_sec",
+    "Unique 15-second views",
+    "People who watched your video for at least 15 seconds",
+  ],
+  [
+    "video_30_sec_watched_actions",
+    "30-second views",
+    "Times your video played for at least 30 seconds",
+  ],
+  ["video_p25_watched_actions", "Watched to 25%", "Times your video was watched to a quarter"],
+  ["video_p50_watched_actions", "Watched to 50%", "Times your video was watched halfway"],
+  ["video_p75_watched_actions", "Watched to 75%", "Times your video was watched to three quarters"],
+  ["video_p95_watched_actions", "Watched to 95%", "Times your video was watched almost to the end"],
+  ["video_p100_watched_actions", "Watched to 100%", "Times your video was watched to the end"],
+  ["video_thruplay_watched_actions", "ThruPlays", "Plays to the end, or for at least 15 seconds"],
+  ["hook_rate", "Hook rate", "Share of impressions where the video was watched to 25%"],
+  ["hold_rate", "Hold rate", "Share of impressions where the video was watched to the end"],
+
+  // ---- conversions
+  [
+    "conversions",
+    "Conversions",
+    "Actions tracked after someone saw or clicked an ad",
+    { source: { kind: "scalar", field: "conversions" } },
+  ],
+  [
+    "convRate",
+    "Conv. rate",
+    "Conversion rate: conversions ÷ clicks",
+    { source: ratio("conversions", "clicks", 100), kind: "pct", group: "conversions" },
+  ],
+  ["registrations", "Registrations", "New accounts created from your ads"],
+  [
+    "deposits",
+    "Deposits",
+    "First deposits made by players from your ads",
+    {
+      source: { kind: "event", family: "Purchases", measure: "count" },
+      kind: "int",
+      group: "conversions",
+    },
+  ],
+  ["results", "Results", "The action each campaign is set up to get, like deposits or leads"],
+  ["leads", "Leads", "Leads from forms and your website"],
+  ["landing_page_views", "Landing page views", "Times your landing page loaded after an ad click"],
+  ["initiate_checkout", "Checkouts started", "Checkouts started after someone saw your ads"],
+  ["event_add_to_cart", "Adds to cart", "Items added to a cart"],
+  ["event_view_content", "Content views", "Key pages or items viewed"],
+  ["event_add_payment_info", "Payment info added", "Times payment details were added"],
+  ["event_subscriptions", "Subscriptions", "Subscriptions started"],
+  ["event_trials_started", "Trials started", "Free trials started"],
+  ["event_searches", "Searches", "Searches made on your site or app"],
+  ["event_contacts", "Contacts", "Times people contacted you"],
+  ["event_app_installs", "App installs", "App installs from your ads"],
+  ["shops_assisted_purchases", "Shop purchases", "Purchases made through your shop"],
+  [
+    "marketing_messages_website_purchase",
+    "Deposits from messages",
+    "Deposits made after a marketing message",
+  ],
+  [
+    "marketing_messages_website_add_to_cart",
+    "Adds to cart from messages",
+    "Items added to a cart after a marketing message",
+  ],
+  [
+    "marketing_messages_website_initiate_checkout",
+    "Checkouts from messages",
+    "Checkouts started after a marketing message",
+  ],
+
+  // ---- conversion value
+  [
+    "revenue",
+    "Revenue",
+    "Value of the conversions your ads brought in",
+    {
+      source: { kind: "scalar", field: "conversion_values" },
+      kind: "money",
+      group: "value",
+    },
+  ],
+  [
+    "roas",
+    "ROAS",
+    "Return on ad spend: revenue ÷ spend",
+    { source: ratio("revenue", "spend"), kind: "multiple" },
+  ],
+  ["value_purchases", "Deposit value", "Total value of the deposits from your ads"],
+  [
+    "avg_order_value",
+    "Avg. deposit value",
+    "Average value of a deposit: revenue ÷ deposits",
+    { source: ratio("revenue", "deposits") },
+  ],
+  ["value_registrations", "Registration value", "Value reported for registrations"],
+  ["value_leads", "Lead value", "Value reported for leads"],
+  ["value_add_to_cart", "Add-to-cart value", "Value of the items added to a cart"],
+  ["value_checkouts_initiated", "Checkout value", "Value of the checkouts started"],
+  ["value_view_content", "Content view value", "Value reported for content views"],
+  [
+    "value_add_payment_info",
+    "Payment info value",
+    "Value reported when payment details were added",
+  ],
+  ["value_subscriptions", "Subscription value", "Value of the subscriptions started"],
+  ["value_trials_started", "Trial value", "Value reported for trials started"],
+  ["value_searches", "Search value", "Value reported for searches"],
+  ["value_contacts", "Contact value", "Value reported for contacts"],
+  ["value_app_installs", "App install value", "Value reported for app installs"],
+  [
+    "marketing_messages_website_purchase_values",
+    "Deposit value from messages",
+    "Value of the deposits made after a marketing message",
+  ],
+
+  // ---- cost per
+  [
+    "costPerConv",
+    "Cost / conv",
+    "Cost per conversion: spend ÷ conversions",
+    { source: ratio("spend", "conversions"), kind: "money", group: "cost" },
+  ],
+  ["cost_per_result", "Cost per result", "Spend ÷ results"],
+  ["cost_per_registration", "Cost per registration", "Spend ÷ registrations"],
+  [
+    "cost_per_purchase",
+    "Cost per deposit",
+    "Spend ÷ deposits",
+    { source: ratio("spend", "deposits") },
+  ],
+  ["cost_per_lead", "Cost per lead", "Spend ÷ leads"],
+  ["cost_per_link_click", "Cost per link click", "Spend ÷ link clicks"],
+  ["cost_per_unique_click", "Cost per unique click", "Spend ÷ people who clicked"],
+  [
+    "cost_per_unique_outbound_click",
+    "Cost per unique outbound click",
+    "Spend ÷ people who clicked through to a site or app",
+  ],
+  ["cost_per_landing_page_views", "Cost per landing page view", "Spend ÷ landing page views"],
+  ["cost_per_checkouts_initiated", "Cost per checkout", "Spend ÷ checkouts started"],
+  ["cost_per_add_to_cart", "Cost per add to cart", "Spend ÷ adds to cart"],
+  ["cost_per_view_content", "Cost per content view", "Spend ÷ content views"],
+  ["cost_per_add_payment_info", "Cost per payment info added", "Spend ÷ payment info added"],
+  ["cost_per_subscriptions", "Cost per subscription", "Spend ÷ subscriptions"],
+  ["cost_per_trials_started", "Cost per trial", "Spend ÷ trials started"],
+  ["cost_per_searches", "Cost per search", "Spend ÷ searches"],
+  ["cost_per_contacts", "Cost per contact", "Spend ÷ contacts"],
+  ["cost_per_app_installs", "Cost per app install", "Spend ÷ app installs"],
+  ["cost_per_messaging_conversations", "Cost per conversation", "Spend ÷ conversations started"],
+  ["cost_per_post_engagements", "Cost per post engagement", "Spend ÷ post engagements"],
+  ["cost_per_post_engagement", "Cost per inline engagement", "Spend ÷ inline post engagements"],
+  ["cost_per_video_views", "Cost per 3-second view", "Spend ÷ 3-second video views"],
+  ["cost_per_thruplay", "Cost per ThruPlay", "Spend ÷ ThruPlays"],
+  ["cost_per_message_delivered", "Cost per message delivered", "Spend ÷ messages delivered"],
+  ["cost_per_message_link_click", "Cost per message link click", "Spend ÷ message link clicks"],
+
+  // ---- messaging
+  [
+    "event_messaging_conversations",
+    "Conversations started",
+    "Conversations people started with you in messages",
+    { group: "messaging" },
+  ],
+  ["marketing_messages_sent", "Messages sent", "Marketing messages sent"],
+  ["marketing_messages_delivered", "Messages delivered", "Marketing messages delivered"],
+  ["marketing_messages_read", "Messages read", "Marketing messages opened"],
+  ["message_read_rate", "Message read rate", "Messages read ÷ messages delivered"],
+  [
+    "marketing_messages_link_btn_click",
+    "Message link clicks",
+    "Clicks on links in marketing messages",
+  ],
+  [
+    "marketing_messages_quick_reply_btn_click",
+    "Message quick replies",
+    "Quick-reply buttons tapped in marketing messages",
+  ],
+];
+
+const KIND: Record<Exclude<ReportColumnKind, "text">, ColumnKind> = {
+  int: "int",
+  money: "money",
+  float: "float",
+  pct: "pct",
+};
+
+/**
+ * Resolve the entries against the internal catalog. Throws on a key the catalog lacks: like
+ * `resultSpec`'s unknown family, a typo would otherwise ship a column that always reads 0, and the
+ * first import in any test or dev run is where that should surface.
+ */
+function resolveEntries(): Omit<PortalColumnDef, "everywhere">[] {
+  return ENTRIES.map(([key, label, hint, overlay = {}]) => {
+    const base = metric(key);
+    const source = overlay.source ?? base?.source;
+    const group = overlay.group ?? base?.group;
+    const baseKind = base && base.kind !== "text" ? KIND[base.kind] : undefined;
+    const kind = overlay.kind ?? baseKind;
+    if (!source || !group || !kind) {
+      throw new Error(`report-columns: "${key}" is neither in the catalog nor fully defined`);
+    }
+    return { key, label, group: GROUP_LABELS[group], kind, hint, source };
+  });
+}
+
+const RESOLVED = resolveEntries();
+const RESOLVED_BY_KEY = new Map(RESOLVED.map((c) => [c.key, c]));
+
+/**
+ * The sources a column reads off a row, following derived dependencies. Throws on a dependency that
+ * is not a portal column, for the same reason as `resolveEntries`.
+ */
+function walkLeaves(key: string, out: ColumnLeaf[], seen: Set<string>): void {
+  if (seen.has(key)) return;
+  seen.add(key);
+  const col = RESOLVED_BY_KEY.get(key);
+  if (!col) throw new Error(`report-columns: dependency "${key}" is not a portal column`);
+  if (col.source.kind === "derived") {
+    for (const dep of col.source.deps) walkLeaves(dep, out, seen);
+  } else {
+    out.push(col.source);
+  }
+}
+
+const LEAVES = new Map<string, readonly ColumnLeaf[]>(
+  RESOLVED.map((c) => {
+    const out: ColumnLeaf[] = [];
+    walkLeaves(c.key, out, new Set());
+    return [c.key, out];
+  }),
+);
+
+/** The row sources behind a column, its derived dependencies followed to the end. */
+export const columnLeaves = (key: string): readonly ColumnLeaf[] => LEAVES.get(key) ?? [];
+
+export const PORTAL_REPORT_COLUMNS: readonly PortalColumnDef[] = RESOLVED.map((c) => ({
+  ...c,
+  // A location, audience, delivery or time breakdown row supplies every leaf but a scalar it lacks.
+  everywhere: columnLeaves(c.key).every(
+    (leaf) => leaf.kind !== "scalar" || BREAKDOWN_FIELDS[leaf.field] === true,
+  ),
+}));
+
+const BY_KEY = new Map(PORTAL_REPORT_COLUMNS.map((c) => [c.key, c]));
+
+export const portalColumn = (key: string): PortalColumnDef | undefined => BY_KEY.get(key);
+
+/** The most columns a request or saved configuration may list. Junk beyond it is refused, not read. */
+export const MAX_REPORT_COLUMNS = 150;
+
+/** What a new report shows — the builder's own starting columns. */
+export const DEFAULT_PORTAL_REPORT_COLUMNS: readonly string[] = [
+  "spend",
+  "impressions",
+  "clicks",
+  "ctr",
+  "cpc",
+];
+
+/** The known keys of `keys`, each once, in the order given. Unknown keys are dropped silently. */
+export function knownColumnKeys(keys: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const k of keys) if (BY_KEY.has(k) && !out.includes(k)) out.push(k);
+  return out;
+}
+
+/** The `portalReportCatalog` op's answer. Static, so built once; `source` never leaves the server. */
+export const PORTAL_REPORT_CATALOG: {
+  breakdowns: CatalogBreakdown[];
+  columns: CatalogColumn[];
+  defaults: string[];
+} = {
+  breakdowns: PORTAL_REPORT_BREAKDOWNS.map(({ key, label, group, hint }) => ({
+    key,
+    label,
+    group,
+    hint,
+  })),
+  columns: PORTAL_REPORT_COLUMNS.map(({ key, label, group, kind, hint, everywhere }) => ({
+    key,
+    label,
+    group,
+    kind,
+    hint,
+    everywhere,
+  })),
+  defaults: [...DEFAULT_PORTAL_REPORT_COLUMNS],
+};

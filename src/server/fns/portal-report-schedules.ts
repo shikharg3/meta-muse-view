@@ -128,7 +128,12 @@ async function compose(
 
   const window = periodWindow(row.period as SchedulePeriod, today);
   const { columns, breakdown, granularity, campaignIds } = config.data;
-  const report = await buildRows(coverage.scope, window, { campaignIds, breakdown, granularity });
+  const report = await buildRows(coverage.scope, window, {
+    campaignIds,
+    breakdown,
+    granularity,
+    columns,
+  });
 
   // The button opens this exact report — same filters, same dates — so the page agrees with the
   // email even after the schedule's next run has moved the window on. Every id in it is a filter

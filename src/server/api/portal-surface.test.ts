@@ -31,6 +31,7 @@ const CLIENT_REACHABLE_OPS = [
   "portalDeleteReportTemplate",
   "portalOverview",
   "portalReport",
+  "portalReportCatalog",
   "portalReportRecipients",
   "portalReportSchedules",
   "portalReportTemplates",

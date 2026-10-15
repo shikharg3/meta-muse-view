@@ -367,8 +367,13 @@ JSON `viewPortalAs` op cannot carry a stream, hence the second function.
 ## Reports: templates and scheduled emails
 
 The Reports page (`/reports`) builds a report with `portalReport` — every figure from
-`buildRows` (`src/server/fns/portal-report.ts`), each day's spend at that day's commission, like
-every other portal number. On top of the builder:
+`buildRows` (`src/server/fns/portal-report.ts`), each source row's spend at its campaign's
+commission for that day, before anything is summed, like every other portal number. Rows split by
+brand, campaign, audience (ad set), ad, age, gender, age & gender, country, region, platform,
+placement, device or hour of day; columns are any of the metrics in
+`src/portal/report-columns.ts`, which `portalReportCatalog` serves to the builder with labels,
+groups and hints. A column a breakdown's rows cannot supply (`everywhere: false`, or e.g. reach by
+hour) comes back `null` and the report's `notes` say so. On top of the builder:
 
 - **Templates** are personal: _Save as template_ keeps the builder's whole configuration (brands,
   campaigns, range, columns, breakdown, granularity) under a name unique per login, and the star

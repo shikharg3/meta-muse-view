@@ -1,6 +1,7 @@
 import { authFailure } from "@/lib/auth/errors";
 import { addDays, isYmd, resolveWindow, type DateWindow } from "@/lib/range";
 import type { Kpis } from "@/lib/types";
+import { PORTAL_REPORT_BREAKDOWN_KEYS } from "@/portal/report-columns";
 import {
   canSeeCampaign,
   narrowToPortalBrands,
@@ -19,11 +20,7 @@ import {
   type PortalSeriesPoint,
 } from "@/server/fns/portal";
 import { buildCreatives } from "@/server/fns/portal-creative";
-import {
-  buildRows,
-  type PortalReportBreakdown,
-  type PortalReportGranularity,
-} from "@/server/fns/portal-report";
+import { buildRows, type PortalReportGranularity } from "@/server/fns/portal-report";
 import type { AnthropicTool } from "../anthropic";
 import type { AgentToolbox, ToolVisual } from "../chat";
 
@@ -228,8 +225,23 @@ const isTrendMetric = (v: unknown): v is TrendMetric =>
 const isDimension = (v: unknown): v is PortalDimension =>
   typeof v === "string" && PORTAL_DIMENSIONS.some((d) => d === v);
 
-const BREAKDOWNS: readonly PortalReportBreakdown[] = ["total", "campaign"];
 const GRANULARITIES: readonly PortalReportGranularity[] = ["range", "day", "week"];
+
+/** `get_report`'s columns: the headline figures the other tools report, under the catalog's keys. */
+const REPORT_TOOL_COLUMNS = [
+  "spend",
+  "impressions",
+  "reach",
+  "clicks",
+  "ctr",
+  "cpc",
+  "cpm",
+  "conversions",
+  "revenue",
+  "roas",
+  "registrations",
+  "deposits",
+];
 
 // ── the toolbox ──────────────────────────────────────────────────────────────────────────────
 
@@ -496,11 +508,11 @@ export function portalToolbox({ scope, brand }: BrandBinding): AgentToolbox {
       definition: {
         name: "get_report",
         description:
-          "A table for the window: one row for the whole brand or one per campaign (breakdown), for the whole range, per day or per week (granularity), with a correct period total. Use for day-by-day or week-by-week tables and campaign-by-period comparisons.",
+          "A table for the window: one row for the whole brand, or one per campaign, audience (adset), ad, age, gender, age_gender, country, region, platform, placement, device or hour of day (breakdown); for the whole range, per day or per week (granularity); with a correct period total. Use for day-by-day or week-by-week tables, campaign-by-period comparisons, and splits by audience, location, placement or device. A null figure is one the breakdown does not record — `notes` says which.",
         input_schema: {
           type: "object",
           properties: {
-            breakdown: { type: "string", enum: BREAKDOWNS },
+            breakdown: { type: "string", enum: PORTAL_REPORT_BREAKDOWN_KEYS },
             granularity: { type: "string", enum: GRANULARITIES },
             ...WINDOW_PROPS,
           },
@@ -508,27 +520,42 @@ export function portalToolbox({ scope, brand }: BrandBinding): AgentToolbox {
         },
       },
       async run(input) {
-        const breakdown = BREAKDOWNS.find((b) => b === input.breakdown);
+        const breakdown = PORTAL_REPORT_BREAKDOWN_KEYS.find((b) => b === input.breakdown);
         const granularity = GRANULARITIES.find((g) => g === input.granularity);
         if (!breakdown || !granularity) {
           return {
-            error: `breakdown must be one of ${BREAKDOWNS.join(", ")}; granularity one of ${GRANULARITIES.join(", ")}.`,
+            error: `breakdown must be one of ${PORTAL_REPORT_BREAKDOWN_KEYS.join(", ")}; granularity one of ${GRANULARITIES.join(", ")}.`,
           };
         }
         const w = windowOf(input);
         if (isToolError(w)) return w;
-        const report = await buildRows(scope, w, { breakdown, granularity });
+        const report = await buildRows(scope, w, {
+          breakdown,
+          granularity,
+          columns: REPORT_TOOL_COLUMNS,
+        });
         const { items, note } = capped(report.rows, 120);
         const whole = report.totals ?? (report.rows.length === 1 ? report.rows[0].metrics : null);
+        // Money and rates to two places, as `metricsOf` does; null stays null ("not recorded").
+        const figures = (metrics: Record<string, number | null>) =>
+          Object.fromEntries(
+            report.columns.map(({ key }) => {
+              const v = metrics[key] ?? null;
+              return [key, v === null ? null : round(v, 2)];
+            }),
+          );
         return {
           range: report.range,
           breakdown,
           granularity,
+          // ctr is a percentage, roas a multiple of spend, money in US dollars.
+          columns: report.columns,
           rowCount: report.rows.length,
-          rows: items.map((r) => ({ label: r.label, period: r.period, ...metricsOf(r.metrics) })),
-          total: whole ? metricsOf(whole) : null,
+          rows: items.map((r) => ({ label: r.label, period: r.period, ...figures(r.metrics) })),
+          total: whole ? figures(whole) : null,
           totalNote:
             "Quote `total` for the period — never add rows up: reach does not add across days or campaigns.",
+          ...(report.notes.length > 0 ? { notes: report.notes } : {}),
           ...(note ? { note } : {}),
         };
       },
