@@ -508,7 +508,7 @@ export function portalToolbox({ scope, brand }: BrandBinding): AgentToolbox {
       definition: {
         name: "get_report",
         description:
-          "A table for the window: one row for the whole brand, or one per campaign, audience (adset), ad, age, gender, age_gender, country, region, platform, placement, device or hour of day (breakdown); for the whole range, per day or per week (granularity); with a correct period total. Use for day-by-day or week-by-week tables, campaign-by-period comparisons, and splits by audience, location, placement or device. A null figure is one the breakdown does not record — `notes` says which.",
+          "A table for the window: one row for the whole brand, or one per campaign, audience (adset), ad, age, gender, age_gender, country, region, platform, placement, device or hour of day (breakdown); for the whole range, per day or per week (granularity); with a correct period total. Use for day-by-day or week-by-week tables, campaign-by-period comparisons, and splits by audience, location, placement or device. A null figure is either not recorded for that breakdown (`notes` says which) or a ratio over zero, such as cost per deposit with no deposits — say it has no value, never that it is 0.",
         input_schema: {
           type: "object",
           properties: {
@@ -536,7 +536,7 @@ export function portalToolbox({ scope, brand }: BrandBinding): AgentToolbox {
         });
         const { items, note } = capped(report.rows, 120);
         const whole = report.totals ?? (report.rows.length === 1 ? report.rows[0].metrics : null);
-        // Money and rates to two places, as `metricsOf` does; null stays null ("not recorded").
+        // Money and rates to two places, as `metricsOf` does; null stays null (no value).
         const figures = (metrics: Record<string, number | null>) =>
           Object.fromEntries(
             report.columns.map(({ key }) => {

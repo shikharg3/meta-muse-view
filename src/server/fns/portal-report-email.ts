@@ -23,7 +23,8 @@ const esc = (s: string): string =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 /**
- * One cell as the portal shows it. "—" is a column the breakdown cannot supply. Money that is a
+ * One cell as the portal shows it. "—" is a cell with no value: a column the breakdown cannot
+ * supply, or a ratio over zero. Money that is a
  * sum (spend, revenue) prints in whole dollars; a cost per or an average, to the cent.
  */
 function formatCell(col: PortalReportColumn, v: number | null): string {

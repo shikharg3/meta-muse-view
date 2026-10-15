@@ -79,8 +79,9 @@ export interface PortalReportRow {
   /** null for a whole-range report, the date for `day`, `<from> → <to>` for `week`. */
   period: string | null;
   /**
-   * One entry per `PortalReport.columns`; null = not available here — the breakdown cannot supply
-   * the column, or no row of the report recorded a field it reads.
+   * One entry per `PortalReport.columns`; null = no value here — the breakdown cannot supply the
+   * column, no row of the report recorded a field it reads, or it is a ratio over zero (a cost per
+   * registration with no registrations). Only the first two get a note.
    */
   metrics: Record<string, number | null>;
 }
@@ -583,22 +584,31 @@ function leafValues(acc: Acc, plan: ReportPlan): Map<string, number> {
   return out;
 }
 
-/** A column's value from a bucket's sources; derived columns from their (memoised) dependencies. */
+/**
+ * A column's value from a bucket's sources; derived columns from their (memoised) dependencies.
+ * A ratio whose denominator is 0 — a cost per registration with no registrations, a CTR with no
+ * impressions — is undefined, not free: null, like a ratio over a null dependency.
+ */
 function cell(
   col: PortalColumnDef,
   leaves: Map<string, number>,
-  memo: Map<string, number>,
-): number {
-  const hit = memo.get(col.key);
-  if (hit !== undefined) return hit;
-  let v: number;
+  memo: Map<string, number | null>,
+): number | null {
+  if (memo.has(col.key)) return memo.get(col.key) ?? null;
+  let v: number | null;
   if (col.source.kind === "derived") {
     const deps: Record<string, number> = {};
+    let defined = true;
     for (const d of col.source.deps) {
       const dep = portalColumn(d);
-      deps[d] = dep ? cell(dep, leaves, memo) : 0;
+      const value = dep ? cell(dep, leaves, memo) : 0;
+      if (value === null || (d === col.per && value === 0)) {
+        defined = false;
+        break;
+      }
+      deps[d] = value;
     }
-    v = col.source.fn(deps);
+    v = defined ? col.source.fn(deps) : null;
   } else {
     v = leaves.get(leafId(col.source)) ?? 0;
   }
@@ -612,7 +622,7 @@ function metricsOf(
   shown: readonly boolean[],
   leaves: Map<string, number>,
 ): Record<string, number | null> {
-  const memo = new Map<string, number>();
+  const memo = new Map<string, number | null>();
   const out: Record<string, number | null> = {};
   plan.columns.forEach((c, i) => {
     out[c.key] = shown[i] ? cell(c, leaves, memo) : null;

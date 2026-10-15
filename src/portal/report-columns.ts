@@ -65,6 +65,12 @@ export interface CatalogBreakdown {
 export interface PortalColumnDef extends CatalogColumn {
   /** Derived dependencies name PORTAL column keys, never catalog-only ones. */
   source: MetricSource;
+  /**
+   * A derived column's denominator: the dependency whose 0 leaves the column undefined — a cost
+   * per nothing, a rate of nothing — which the report answers null rather than a 0 that reads as
+   * "free". Every derived source is a ratio, `deps: [numerator, denominator]`.
+   */
+  per?: string;
 }
 
 /** A source that reads a row rather than other columns. */
@@ -460,9 +466,10 @@ const KIND: Record<Exclude<ReportColumnKind, "text">, ColumnKind> = {
 };
 
 /**
- * Resolve the entries against the internal catalog. Throws on a key the catalog lacks: like
- * `resultSpec`'s unknown family, a typo would otherwise ship a column that always reads 0, and the
- * first import in any test or dev run is where that should surface.
+ * Resolve the entries against the internal catalog. Throws on a key the catalog lacks, or on a
+ * derived source that is not a two-part ratio: like `resultSpec`'s unknown family, a typo would
+ * otherwise ship a column that always reads 0, and the first import in any test or dev run is where
+ * that should surface.
  */
 function resolveEntries(): Omit<PortalColumnDef, "everywhere">[] {
   return ENTRIES.map(([key, label, hint, overlay = {}]) => {
@@ -474,7 +481,11 @@ function resolveEntries(): Omit<PortalColumnDef, "everywhere">[] {
     if (!source || !group || !kind) {
       throw new Error(`report-columns: "${key}" is neither in the catalog nor fully defined`);
     }
-    return { key, label, group: GROUP_LABELS[group], kind, hint, source };
+    if (source.kind === "derived" && source.deps.length !== 2) {
+      throw new Error(`report-columns: derived "${key}" is not a [numerator, denominator] ratio`);
+    }
+    const per = source.kind === "derived" ? source.deps[1] : undefined;
+    return { key, label, group: GROUP_LABELS[group], kind, hint, source, per };
   });
 }
 
