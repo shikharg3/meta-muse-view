@@ -50,8 +50,11 @@ export interface CatalogColumn {
   group: string;
   kind: ColumnKind;
   hint: string;
-  /** False = only on the Brand/Campaign/Audience/Ad breakdowns: it needs a field breakdown rows lack. */
-  everywhere: boolean;
+  /**
+   * Breakdown keys this column is answered null on, for want of data: the field is not on those
+   * rows (`suppliesLeaf`). Empty = available on every breakdown.
+   */
+  notFor: PortalReportBreakdown[];
 }
 
 export interface CatalogBreakdown {
@@ -155,7 +158,7 @@ export function breakdownOf(key: PortalReportBreakdown): CatalogBreakdown {
 
 /**
  * Fields a location, audience, delivery or time breakdown row carries as numbers. Its `actions` and
- * `action_values` ride along too, so event, action and result sources are available everywhere.
+ * `action_values` ride along too, so event, action and result sources are usually there as well.
  */
 const BREAKDOWN_FIELDS: Record<string, true> = {
   spend: true,
@@ -165,6 +168,44 @@ const BREAKDOWN_FIELDS: Record<string, true> = {
   conversions: true,
   conversion_values: true,
 };
+
+/**
+ * Event families Meta records on its own apps. It still reports these by region; website and app
+ * conversions it does not — in production every region row carries on-platform actions only and no
+ * `action_values` at all, so their conversion columns would read a confident, wrong 0.
+ */
+const ON_PLATFORM_FAMILIES: Record<string, true> = {
+  "Link clicks": true,
+  "Post engagements": true,
+  "Video views": true,
+};
+
+/**
+ * Whether a breakdown's rows can supply a source. The ONE rule both the picker (`notFor`) and the
+ * report engine (which answers null where this is false) read, so they cannot disagree.
+ *
+ * Brand, campaign, ad set and ad rows are whole `insights_daily` rows and supply everything. A
+ * segment row supplies `BREAKDOWN_FIELDS` and its actions, with two gaps found in production:
+ * hourly stats carry no reach (the stored 0 means "not reported", not "nobody"), and region rows
+ * carry no website conversions, conversion values or `action_values`.
+ */
+export function suppliesLeaf(breakdown: PortalReportBreakdown, leaf: ColumnLeaf): boolean {
+  if (isStructureBreakdown(breakdown)) return true;
+  if (leaf.kind === "scalar" && BREAKDOWN_FIELDS[leaf.field] !== true) return false;
+  if (breakdown === "hour") return !(leaf.kind === "scalar" && leaf.field === "reach");
+  if (breakdown === "region") {
+    switch (leaf.kind) {
+      case "result":
+      case "action":
+        return false;
+      case "scalar":
+        return leaf.field !== "conversions" && leaf.field !== "conversion_values";
+      case "event":
+        return leaf.measure === "count" && ON_PLATFORM_FAMILIES[leaf.family] === true;
+    }
+  }
+  return true;
+}
 
 /**
  * Counts of distinct people rather than events. A row takes, per entity in it (campaign, or ad
@@ -471,7 +512,7 @@ const KIND: Record<Exclude<ReportColumnKind, "text">, ColumnKind> = {
  * otherwise ship a column that always reads 0, and the first import in any test or dev run is where
  * that should surface.
  */
-function resolveEntries(): Omit<PortalColumnDef, "everywhere">[] {
+function resolveEntries(): Omit<PortalColumnDef, "notFor">[] {
   return ENTRIES.map(([key, label, hint, overlay = {}]) => {
     const base = metric(key);
     const source = overlay.source ?? base?.source;
@@ -521,9 +562,8 @@ export const columnLeaves = (key: string): readonly ColumnLeaf[] => LEAVES.get(k
 
 export const PORTAL_REPORT_COLUMNS: readonly PortalColumnDef[] = RESOLVED.map((c) => ({
   ...c,
-  // A location, audience, delivery or time breakdown row supplies every leaf but a scalar it lacks.
-  everywhere: columnLeaves(c.key).every(
-    (leaf) => leaf.kind !== "scalar" || BREAKDOWN_FIELDS[leaf.field] === true,
+  notFor: PORTAL_REPORT_BREAKDOWN_KEYS.filter(
+    (b) => !columnLeaves(c.key).every((leaf) => suppliesLeaf(b, leaf)),
   ),
 }));
 
@@ -562,13 +602,13 @@ export const PORTAL_REPORT_CATALOG: {
     group,
     hint,
   })),
-  columns: PORTAL_REPORT_COLUMNS.map(({ key, label, group, kind, hint, everywhere }) => ({
+  columns: PORTAL_REPORT_COLUMNS.map(({ key, label, group, kind, hint, notFor }) => ({
     key,
     label,
     group,
     kind,
     hint,
-    everywhere,
+    notFor,
   })),
   defaults: [...DEFAULT_PORTAL_REPORT_COLUMNS],
 };

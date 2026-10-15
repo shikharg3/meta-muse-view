@@ -97,10 +97,11 @@ export interface PortalReport {
    * there is at most one row, which already is the total.
    *
    * Computed here rather than by summing `rows` in the browser because the de-duplicated counts do
-   * not add up: reach is each entity's largest single day, so a total over seven daily rows is the
-   * peak day per entity, not the sum of seven. Event counts ARE summed from the rows — each row
-   * resolves its own Meta action variant (`familyCount`), and re-resolving over the whole report
-   * could pick a variant some campaigns never fire and drop their counts.
+   * not add up. Reach (and unique clicks, …) in the total is each CAMPAIGN's largest single day,
+   * summed, whatever the breakdown — the Overview's Reach tile — so it is the same figure by brand,
+   * by ad set or by country; a row keeps its own entity's peaks. Event counts ARE summed from the
+   * rows — each row resolves its own Meta action variant (`familyCount`), and re-resolving over the
+   * whole report could pick a variant some campaigns never fire and drop their counts.
    */
   totals: Record<string, number | null> | null;
   range: { since: string; until: string; days: number };
@@ -216,32 +217,34 @@ function countryLabel(code: string): string {
 
 const HOUR = /^(\d{2}:\d{2}):\d{2} - (\d{2}:\d{2}):\d{2}$/;
 
-/**
- * Event families Meta records on its own apps. It still reports these by region; website and app
- * conversions it does not — in production every region row carries on-platform actions only and no
- * `action_values` at all, so their conversion columns would read a confident, wrong 0.
- */
-const ON_PLATFORM_FAMILIES: Record<string, true> = {
-  "Link clicks": true,
-  "Post engagements": true,
-  "Video views": true,
+/** "18-24" → 18, "65+" → 65; anything without a leading number ("Unknown") after every age. */
+const ageRank = (label: string): number => {
+  const n = Number.parseInt(label, 10);
+  return Number.isNaN(n) ? 1000 : n;
 };
+
+const GENDER_RANK: Record<string, number> = { Women: 0, Men: 1, Unknown: 2 };
 
 interface Segment {
   /** The stored `breakdown_type`. */
   type: string;
   label: (value: string) => string;
-  /** A source these rows lack although breakdown rows usually carry it. */
-  lacks?: (leaf: ColumnLeaf) => boolean;
+  /**
+   * A natural row order, from the label, for an axis that has one (hours, age bands): rows sort
+   * by it within each period instead of by spend. Lower first.
+   */
+  rank?: (label: string) => number;
 }
 
 /**
  * Where each segment breakdown's rows come from and how a value reads. Read at level 'campaign'
  * only, for the scoped campaigns — the account-level copy of the same rows would mix in every other
- * client on the account. A composite value is stored pipe-joined and shown " · "-joined.
+ * client on the account. A composite value is stored pipe-joined and shown " · "-joined. Which
+ * columns a segment's rows cannot supply is `suppliesLeaf` in `@/portal/report-columns`, shared
+ * with the picker.
  */
 const SEGMENTS: Record<SegmentBreakdown, Segment> = {
-  age: { type: "age", label: (v) => v },
+  age: { type: "age", label: (v) => v, rank: ageRank },
   gender: { type: "gender", label: (v) => word(GENDER, v) },
   age_gender: {
     type: "age|gender",
@@ -249,19 +252,13 @@ const SEGMENTS: Record<SegmentBreakdown, Segment> = {
       const [age = "", gender = ""] = v.split("|");
       return `${age} · ${word(GENDER, gender)}`;
     },
+    rank: (label) => {
+      const [age = "", gender = ""] = label.split(" · ");
+      return ageRank(age) * 10 + (GENDER_RANK[gender] ?? 3);
+    },
   },
   country: { type: "country", label: countryLabel },
-  region: {
-    type: "region",
-    label: (v) => v,
-    lacks: (leaf) =>
-      leaf.kind === "result" ||
-      leaf.kind === "action" ||
-      (leaf.kind === "scalar" &&
-        (leaf.field === "conversions" || leaf.field === "conversion_values")) ||
-      (leaf.kind === "event" &&
-        (leaf.measure === "value" || ON_PLATFORM_FAMILIES[leaf.family] !== true)),
-  },
+  region: { type: "region", label: (v) => v },
   platform: { type: "publisher_platform", label: (v) => word(PLATFORM, v) },
   placement: {
     type: "publisher_platform|platform_position|impression_device",
@@ -283,8 +280,11 @@ const SEGMENTS: Record<SegmentBreakdown, Segment> = {
       const m = HOUR.exec(v);
       return m ? `${m[1]}–${m[2]}` : v;
     },
-    // Meta returns no reach for hourly stats: the stored 0 is "not reported", not "nobody".
-    lacks: (leaf) => leaf.kind === "scalar" && leaf.field === "reach",
+    // "07:00–07:59" → 7; an unreadable value after the 24 hours.
+    rank: (label) => {
+      const n = Number.parseInt(label, 10);
+      return Number.isNaN(n) ? 99 : n;
+    },
   },
 };
 
@@ -337,20 +337,28 @@ export interface ReportPlan {
   notes: string[];
 }
 
-/**
- * The note for columns shown as —: "The X column isn't recorded <where>, …" for one, else
- * "A, B and C aren't recorded <where>, …" (past six: "A, B, C and 4 more columns …").
- */
+/** Two or more labels in words: "A and B", "A, B and C" (past six: "A, B, C and 4 more columns"). */
+const labelList = (labels: string[]): string =>
+  labels.length <= 6
+    ? `${labels.slice(0, -1).join(", ")} and ${labels[labels.length - 1]}`
+    : `${labels.slice(0, 3).join(", ")} and ${labels.length - 3} more columns`;
+
+/** The note for columns shown as —: "The X column isn't recorded <where>, …", or a list's. */
 function unrecordedNote(labels: string[], where: string): string[] {
   if (labels.length === 0) return [];
-  if (labels.length === 1) {
-    return [`The ${labels[0]} column isn't recorded ${where}, so it shows as —`];
-  }
-  const list =
-    labels.length <= 6
-      ? `${labels.slice(0, -1).join(", ")} and ${labels[labels.length - 1]}`
-      : `${labels.slice(0, 3).join(", ")} and ${labels.length - 3} more columns`;
-  return [`${list} aren't recorded ${where}, so they show as —`];
+  return labels.length === 1
+    ? [`The ${labels[0]} column isn't recorded ${where}, so it shows as —`]
+    : [`${labelList(labels)} aren't recorded ${where}, so they show as —`];
+}
+
+/** The note for columns whose rows have figures but whose total is — (see `assembleReport`). */
+function unrecordedTotalNote(labels: string[]): string[] {
+  if (labels.length === 0) return [];
+  return labels.length === 1
+    ? [`The ${labels[0]} total isn't recorded for these campaigns as a whole, so it shows as —`]
+    : [
+        `Totals for ${labelList(labels)} aren't recorded for these campaigns as a whole, so they show as —`,
+      ];
 }
 
 /** The columns to show (unknown keys dropped, defaults when none remain) and what they need. */
@@ -362,12 +370,7 @@ export function planReport(
   const columns = (keys.length > 0 ? keys : DEFAULT_PORTAL_REPORT_COLUMNS).flatMap(
     (k) => portalColumn(k) ?? [],
   );
-  const structure = isStructureBreakdown(breakdown);
-  const lacks = structure ? undefined : SEGMENTS[breakdown as SegmentBreakdown].lacks;
-  const available = columns.map(
-    (c) =>
-      structure || (c.everywhere && !(lacks && columnLeaves(c.key).some((leaf) => lacks(leaf)))),
-  );
+  const available = columns.map((c) => !c.notFor.includes(breakdown));
 
   // Spend always: rows are ordered and capped by it, whatever the columns.
   const byId = new Map<string, ColumnLeaf>([["s:spend", { kind: "scalar", field: "spend" }]]);
@@ -498,27 +501,7 @@ function fold(
   spec: ResultSpec | undefined,
 ): void {
   for (let i = 0; i < acc.scalars.length; i++) acc.scalars[i] += rowScalar(row, spend, i);
-
-  const slots = plan.dedupSlots.length + (plan.resultReachSlot >= 0 ? 1 : 0);
-  if (slots > 0) {
-    let byDate = acc.days.get(row.entityId);
-    if (!byDate) {
-      byDate = new Map();
-      acc.days.set(row.entityId, byDate);
-    }
-    let day = byDate.get(row.date);
-    if (!day) {
-      day = new Float64Array(slots);
-      byDate.set(row.date, day);
-    }
-    for (let k = 0; k < plan.dedupSlots.length; k++) {
-      day[k] += rowScalar(row, spend, plan.dedupSlots[k]);
-    }
-    if (plan.resultReachSlot >= 0 && spec && isReachSpec(spec)) {
-      day[plan.resultReachSlot] += row.reach;
-    }
-  }
-
+  foldPeaks(acc, row, plan, spec);
   if (plan.actions) sumInto(acc.events, row.actions);
   if (plan.actionValues) sumInto(acc.eventValues, row.actionValues);
   if (plan.results && spec && !isReachSpec(spec)) {
@@ -538,6 +521,27 @@ function fold(
   }
 }
 
+/** The de-duplicated slots alone: a row's day, per entity, for the peak-day convention. */
+function foldPeaks(acc: Acc, row: SourceRow, plan: ReportPlan, spec: ResultSpec | undefined): void {
+  const slots = plan.dedupSlots.length + (plan.resultReachSlot >= 0 ? 1 : 0);
+  if (slots === 0) return;
+  let byDate = acc.days.get(row.entityId);
+  if (!byDate) {
+    byDate = new Map();
+    acc.days.set(row.entityId, byDate);
+  }
+  let day = byDate.get(row.date);
+  if (!day) {
+    day = new Float64Array(slots);
+    byDate.set(row.date, day);
+  }
+  // Spend is never de-duplicated, so the marked-up figure is not needed here.
+  for (let k = 0; k < plan.dedupSlots.length; k++) day[k] += rowScalar(row, 0, plan.dedupSlots[k]);
+  if (plan.resultReachSlot >= 0 && spec && isReachSpec(spec)) {
+    day[plan.resultReachSlot] += row.reach;
+  }
+}
+
 /**
  * Each slot's value for the bucket: per entity, its largest single day (a day's rows summed first —
  * a total across segments has several rows per campaign-day), then summed across entities.
@@ -554,9 +558,12 @@ function peakSums(acc: Acc, slots: number): Float64Array {
   return out;
 }
 
-/** Every planned source's value for a bucket, by `leafId`. */
-function leafValues(acc: Acc, plan: ReportPlan): Map<string, number> {
-  const peaks = peakSums(acc, plan.dedupSlots.length + (plan.resultReachSlot >= 0 ? 1 : 0));
+/**
+ * Every planned source's value for a bucket, by `leafId`. The de-duplicated ones are the peaks of
+ * `people` — the bucket itself, except for a total taken from campaign-level days.
+ */
+function leafValues(acc: Acc, plan: ReportPlan, people: Acc = acc): Map<string, number> {
+  const peaks = peakSums(people, plan.dedupSlots.length + (plan.resultReachSlot >= 0 ? 1 : 0));
   const out = new Map<string, number>();
   for (const leaf of plan.leaves) {
     let v: number;
@@ -644,6 +651,14 @@ export interface AssembleInput {
   resultSpecOf: (campaignId: string) => ResultSpec;
   /** What tells two groups with the same label apart (an ad set's campaign alias). */
   contextOf?: (group: string) => string | undefined;
+  /**
+   * Campaign-level days (`entityId` = the campaign, `extra` in `plan.extras` order) the TOTAL's
+   * de-duplicated counts are taken from, when `rows` are not campaign days themselves. Absent =
+   * `rows` are campaign days (the Brand and Campaign breakdowns).
+   */
+  campaignDays?: readonly SourceRow[];
+  /** A natural order for the row labels (hours, age bands), lowest first; absent = by spend. */
+  rankOf?: (label: string) => number;
 }
 
 interface Bucket {
@@ -653,12 +668,45 @@ interface Bucket {
 }
 
 /**
+ * `plan.extras` fields no row of `rows` (that `keep` accepts) stores — none when there is no row to
+ * judge by.
+ */
+function unstoredExtras(
+  plan: ReportPlan,
+  rows: readonly SourceRow[],
+  keep: (row: SourceRow) => boolean = () => true,
+): Set<string> {
+  const stored = plan.extras.map(() => false);
+  let any = false;
+  for (const row of rows) {
+    if (!keep(row)) continue;
+    any = true;
+    for (let j = 0; j < stored.length; j++) {
+      if ((row.extra[j] ?? null) !== null) stored[j] = true;
+    }
+  }
+  return new Set(any ? plan.extras.filter((_, j) => !stored[j]) : []);
+}
+
+/** Per column: whether it reads, directly or through a derived dependency, one of `fields`. */
+const readsAny = (plan: ReportPlan, fields: Set<string>): boolean[] =>
+  plan.columns.map((c) =>
+    columnLeaves(c.key).some((leaf) => leaf.kind === "scalar" && fields.has(leaf.field)),
+  );
+
+/**
  * The pure half of `buildRows`: fold marked-up source rows into report rows and totals.
  *
  * A raw field that NO source row of the report carries was never synced for these rows rather
  * than zero, so every column reading it — directly or through a derived dependency — answers null
  * in the rows and the total, with a note. One row carrying it is enough to trust the others' 0:
  * Meta leaves zero-valued fields out of a row.
+ *
+ * The total's de-duplicated counts (reach, unique clicks, … and everything derived from them) are
+ * the same whatever the breakdown: each campaign's largest day, summed — from `campaignDays` when
+ * the rows are ad sets, ads or segments. Summing ad-set peaks would count a person reached by two
+ * ad sets twice, and a total that moved with the row axis would contradict the Overview. A field
+ * the campaign days never carry leaves those totals null, with a note.
  */
 export function assembleReport(
   input: AssembleInput,
@@ -677,37 +725,42 @@ export function assembleReport(
   };
   for (const group of input.seeds) if (labelOf.has(group)) bucketAt(group, null);
 
-  const total = newAcc(plan);
   const specs = new Map<string, ResultSpec>();
-  /** Per `plan.extras` field: whether any folded row stored it. */
-  const stored = plan.extras.map(() => false);
-  let folded = 0;
-  rows.forEach((row, i) => {
-    if (!labelOf.has(row.group)) return;
-    let spec: ResultSpec | undefined;
-    if (plan.results) {
-      spec = specs.get(row.campaignId);
-      if (!spec) {
-        spec = input.resultSpecOf(row.campaignId);
-        specs.set(row.campaignId, spec);
-      }
+  const specOf = (campaignId: string): ResultSpec | undefined => {
+    if (!plan.results) return undefined;
+    let spec = specs.get(campaignId);
+    if (!spec) {
+      spec = input.resultSpecOf(campaignId);
+      specs.set(campaignId, spec);
     }
+    return spec;
+  };
+
+  const total = newAcc(plan);
+  const labelled = (row: SourceRow): boolean => labelOf.has(row.group);
+  rows.forEach((row, i) => {
+    if (!labelled(row)) return;
+    const spec = specOf(row.campaignId);
     const spend = marked[i].spend;
     fold(bucketAt(row.group, input.periodOf(row.date)).acc, row, spend, plan, spec);
     fold(total, row, spend, plan, spec);
-    folded++;
-    for (let j = 0; j < stored.length; j++) {
-      if ((row.extra[j] ?? null) !== null) stored[j] = true;
-    }
   });
 
-  // With no rows at all there is nothing to judge by; every cell is a seeded zero anyway.
-  const unstored = new Set(folded > 0 ? plan.extras.filter((_, j) => !stored[j]) : []);
-  const shown = plan.columns.map(
-    (c, i) =>
-      plan.available[i] &&
-      !columnLeaves(c.key).some((leaf) => leaf.kind === "scalar" && unstored.has(leaf.field)),
-  );
+  let people = total;
+  if (input.campaignDays) {
+    people = newAcc(plan);
+    for (const day of input.campaignDays) foldPeaks(people, day, plan, specOf(day.campaignId));
+  }
+
+  const rowGaps = readsAny(plan, unstoredExtras(plan, rows, labelled));
+  const shown = plan.columns.map((_, i) => plan.available[i] && !rowGaps[i]);
+  const totalGaps = input.campaignDays
+    ? readsAny(
+        plan,
+        new Set([...unstoredExtras(plan, input.campaignDays)].filter((f) => plan.slotOf.has(f))),
+      )
+    : plan.columns.map(() => false);
+  const totalShown = shown.map((s, i) => s && !totalGaps[i]);
 
   // Two ad sets (or ads) under one name read as one: tell them apart by campaign — but only where
   // the campaigns differ, or the suffix would repeat on every copy and tell nothing apart.
@@ -733,18 +786,22 @@ export function assembleReport(
       const id = leafId(leaf);
       familySums.set(id, (familySums.get(id) ?? 0) + (leaves.get(id) ?? 0));
     }
+    const label = labelFor(b.group);
     return {
-      label: labelFor(b.group),
+      label,
       period: b.period,
       metrics: metricsOf(plan, shown, leaves),
       spend: leaves.get("s:spend") ?? 0,
+      rank: input.rankOf?.(label) ?? 0,
     };
   });
 
-  // Chronological first — a split report is read down the time axis — then the biggest spender
-  // within each period, which is the order the campaign table uses.
+  // Chronological first — a split report is read down the time axis — then, within each period,
+  // the axis's own order where it has one (hours, age bands), else the biggest spender first, which
+  // is the order the campaign table uses.
   const order = (a: (typeof all)[number], b: (typeof all)[number]): number =>
     (a.period ?? "").localeCompare(b.period ?? "") ||
+    a.rank - b.rank ||
     b.spend - a.spend ||
     a.label.localeCompare(b.label);
   const kept =
@@ -755,9 +812,9 @@ export function assembleReport(
 
   let totals: Record<string, number | null> | null = null;
   if (all.length > 1) {
-    const leaves = leafValues(total, plan);
+    const leaves = leafValues(total, plan, people);
     for (const [id, sum] of familySums) leaves.set(id, sum);
-    totals = metricsOf(plan, shown, leaves);
+    totals = metricsOf(plan, totalShown, leaves);
   }
 
   return {
@@ -768,6 +825,11 @@ export function assembleReport(
         plan.columns.filter((_, i) => plan.available[i] && !shown[i]).map((c) => c.label),
         "for these campaigns",
       ),
+      ...(totals
+        ? unrecordedTotalNote(
+            plan.columns.filter((_, i) => shown[i] && !totalShown[i]).map((c) => c.label),
+          )
+        : []),
       ...(all.length > MAX_REPORT_ROWS
         ? [
             `Showing the ${MAX_REPORT_ROWS.toLocaleString("en-US")} rows with the most spend out of ${all.length.toLocaleString("en-US")}; the total covers every row`,
@@ -835,12 +897,19 @@ interface Source {
   contextOf?: (group: string) => string | undefined;
 }
 
-/** `insights_daily` rows at one level, for the entities `entities` selects. */
+/**
+ * `insights_daily` rows at one level, for the entities `entities` selects. `need.extras` is the
+ * `SourceRow.extra` layout; a null entry is a slot left null without reading it.
+ */
 async function dailyRows(
   level: "campaign" | "adset" | "ad",
   entities: SQL,
   w: DateWindow,
-  plan: ReportPlan,
+  need: {
+    actions: boolean;
+    actionValues: boolean;
+    extras: readonly (string | null)[];
+  },
 ) {
   const rows = await db
     .select({
@@ -852,14 +921,18 @@ async function dailyRows(
       clicks: I.clicks,
       conversions: I.conversions,
       conversionValues: I.conversionValues,
-      actions: plan.actions ? sql<unknown>`${I.actions}` : sql<unknown>`null`,
-      actionValues: plan.actionValues ? sql<unknown>`${I.actionValues}` : sql<unknown>`null`,
+      actions: need.actions ? sql<unknown>`${I.actions}` : sql<unknown>`null`,
+      actionValues: need.actionValues ? sql<unknown>`${I.actionValues}` : sql<unknown>`null`,
       // Only the requested raw fields, never the whole blob.
       extra:
-        plan.extras.length > 0
+        need.extras.length > 0
           ? sql<unknown>`jsonb_build_array(${sql.join(
-              plan.extras.map((f) =>
-                Object.hasOwn(PROMOTED, f) ? PROMOTED[f] : sql`${I.raw} -> ${f}::text`,
+              need.extras.map((f) =>
+                f === null
+                  ? sql`null`
+                  : Object.hasOwn(PROMOTED, f)
+                    ? PROMOTED[f]
+                    : sql`${I.raw} -> ${f}::text`,
               ),
               sql`, `,
             )})`
@@ -1053,6 +1126,28 @@ async function readSource(
 }
 
 /**
+ * The scoped campaign days a total's de-duplicated counts are taken from: reach and the requested
+ * de-duplicated raw fields only, in `plan.extras` layout (every other slot null, unread).
+ */
+async function readCampaignDays(
+  w: DateWindow,
+  campaignIds: string[],
+  plan: ReportPlan,
+): Promise<SourceRow[]> {
+  const allowed = new Set(campaignIds);
+  const days = await dailyRows("campaign", inArray(I.entityId, campaignIds), w, {
+    actions: false,
+    actionValues: false,
+    extras: plan.extras.map((f) => (plan.slotOf.has(f) ? f : null)),
+  });
+  const out: SourceRow[] = [];
+  for (const d of days) {
+    if (allowed.has(d.entityId)) out.push({ ...d, campaignId: d.entityId, group: d.entityId });
+  }
+  return out;
+}
+
+/**
  * Each campaign's result spec — the event its ad sets optimise for, else its objective's — loaded
  * only when a results column was asked for.
  */
@@ -1101,10 +1196,19 @@ export async function buildRows(
   );
   if (campaignIds.length === 0) return { ...shell, rows: [], totals: null, notes: plan.notes };
 
-  const [source, commissions, specs] = await Promise.all([
+  // The total's de-duplicated counts always come from campaign days (`assembleReport`). The Brand
+  // and Campaign breakdowns read campaign days anyway; the others read them once more, selecting
+  // only the de-duplicated fields.
+  const fromCampaignDays =
+    req.breakdown !== "total" &&
+    req.breakdown !== "campaign" &&
+    (plan.dedupSlots.length > 0 || plan.resultReachSlot >= 0);
+
+  const [source, commissions, specs, campaignDays] = await Promise.all([
     readSource(scope, w, campaignIds, plan),
     loadCommissions(campaignIds),
     plan.results ? resultSpecs(campaignIds) : Promise.resolve(new Map<string, ResultSpec>()),
+    fromCampaignDays ? readCampaignDays(w, campaignIds, plan) : Promise.resolve(undefined),
   ]);
   const marked = markupRows(
     source.rows,
@@ -1142,6 +1246,10 @@ export async function buildRows(
     periodOf,
     resultSpecOf: (id) => specs.get(id) ?? resultSpec(null),
     contextOf: source.contextOf,
+    campaignDays,
+    rankOf: isStructureBreakdown(req.breakdown)
+      ? undefined
+      : SEGMENTS[req.breakdown as SegmentBreakdown].rank,
   });
   return { ...shell, ...assembled, notes: [...plan.notes, ...assembled.notes] };
 }

@@ -372,9 +372,11 @@ commission for that day, before anything is summed, like every other portal numb
 brand, campaign, audience (ad set), ad, age, gender, age & gender, country, region, platform,
 placement, device or hour of day; columns are any of the metrics in
 `src/portal/report-columns.ts`, which `portalReportCatalog` serves to the builder with labels,
-groups and hints. A column a breakdown's rows cannot supply (`everywhere: false`, or e.g. reach by
-hour) comes back `null` and the report's `notes` say so; a ratio over zero (cost per registration
-with no registrations) is `null` too, without a note. On top of the builder:
+groups and hints. A column a breakdown's rows cannot supply (the column's `notFor` lists those
+breakdowns, e.g. reach by hour) comes back `null` and the report's `notes` say so; a ratio over
+zero (cost per registration with no registrations) is `null` too, without a note. The total's
+reach and other de-duplicated counts are always each campaign's largest day, summed, so they do not
+change with the breakdown. Hours and age bands list in their own order. On top of the builder:
 
 - **Templates** are personal: _Save as template_ keeps the builder's whole configuration (brands,
   campaigns, range, columns, breakdown, granularity) under a name unique per login, and the star
