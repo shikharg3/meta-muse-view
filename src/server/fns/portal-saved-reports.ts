@@ -59,7 +59,10 @@ export interface Coverage {
  * must never quietly widen into the owner's other brands and mail them to people checked only
  * against the brands the schedule names.
  */
-export function reportCoverage(scope: PortalScope, config: ReportConfig): Coverage | null {
+export function reportCoverage(
+  scope: PortalScope,
+  config: Pick<ReportConfig, "brandIds" | "campaignIds">,
+): Coverage | null {
   const known = new Set(portalBrands(scope).map((b) => b.id));
   const brandIds = config.brandIds.filter((id) => known.has(id));
   if (brandIds.length === 0) return null;
@@ -153,12 +156,7 @@ export async function fetchReportRecipients(
 ): Promise<Recipient[]> {
   const actor = currentPortalActor();
   const scope = await portalScope(actor);
-  const coverage = reportCoverage(scope, {
-    ...selection,
-    columns: ["spend"],
-    breakdown: "total",
-    granularity: "range",
-  });
+  const coverage = reportCoverage(scope, selection);
   if (!coverage) return [];
   const cache = new Map([[actor.id, Promise.resolve(scope)]]);
   const people = await eligibleRecipients(coverage, cache);

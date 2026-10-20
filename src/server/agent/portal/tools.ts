@@ -509,7 +509,7 @@ export function portalToolbox({ scope, brand }: BrandBinding): AgentToolbox {
       definition: {
         name: "get_report",
         description:
-          "A table for the window: one row for the whole brand, or one per campaign, audience (adset), ad, age, gender, age_gender, country, region, platform, placement, device or hour of day (breakdown); for the whole range, per day or per week (granularity); with a correct period total. Use for day-by-day or week-by-week tables, campaign-by-period comparisons, and splits by audience, location, placement or device. A null figure is either not recorded for that breakdown (`notes` says which) or a ratio over zero, such as cost per purchase with no purchases — say it has no value, never that it is 0.",
+          "A table for the window: one row for the whole brand, or one per campaign, campaign group (group: campaigns sharing a name, or grouped by the account team), audience (adset), ad, age, gender, age_gender, country, region, platform, placement, device or hour of day (breakdown); for the whole range, per day or per week (granularity); with a correct period total. Use for day-by-day or week-by-week tables, campaign-by-period comparisons, and splits by audience, location, placement or device. A null figure is either not recorded for that breakdown (`notes` says which) or a ratio over zero, such as cost per purchase with no purchases — say it has no value, never that it is 0.",
         input_schema: {
           type: "object",
           properties: {

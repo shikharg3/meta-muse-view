@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { db, schema } from "@/db/client";
 import { addDays } from "@/lib/range";
+import { familyCount, windowStart } from "@/server/agg";
 import { LIVE_STATUSES } from "@/notion/parse";
 import {
   autoGroupKey,
@@ -24,6 +25,12 @@ import {
   type EffectiveCommission,
 } from "@/portal/markup";
 import { clientTokens, reviewName, type NameFlag } from "@/portal/name-review";
+import {
+  DEFAULT_KEY_RESULT,
+  KEY_RESULT_METRICS,
+  KEY_RESULT_OPTIONS,
+  portalColumn,
+} from "@/portal/report-columns";
 import { groupNames, loadGroupInputs, type GroupInputs } from "@/portal/scope";
 import { effectiveAccountIds } from "@/sync/jobs/clients";
 import { audit, requireAdmin } from "./auth";
@@ -202,6 +209,8 @@ export interface BrandAdminView {
   pageName: string | null;
   /** The default profile photo, a public https URL; null = initials. */
   pageAvatarUrl: string | null;
+  /** The client's Key result in reports (`KEY_RESULT_METRICS` key); null = the default. */
+  reportResultMetric: string | null;
   /** The client default as billed, day by day: its dated schedule over the agency default. */
   commissionTimeline: EffectiveCommission[];
   /** Resolved on read from the project selection — not a stored mapping. */
@@ -226,6 +235,74 @@ export interface BrandAdminView {
   /** How many of those a client can see: every one not hidden (names default to Meta's own). */
   visibleCampaignCount: number;
   createdAt: string;
+}
+
+/** One Key result an admin may pick for a client, with how often it happened lately. */
+export interface ReportResultOption {
+  key: string;
+  /** The name client reports show it under. */
+  label: string;
+  /** Over the client's visible campaigns, the last `RESULT_VOLUME_DAYS` days. */
+  count: number;
+}
+
+/** The window the Key result picker counts volume over. */
+const RESULT_VOLUME_DAYS = 30;
+
+/**
+ * A client's Key result choices, largest first, each counted over the campaigns its portal shows
+ * for the last 30 days — the picker's question is which of them the client actually has volume in.
+ *
+ * Counted as the reports count them: per campaign-day, each event's first variant Meta reported
+ * (`familyCount`), then summed. Reading the window's actions as one pile instead could pick a
+ * variant only some campaigns fire and undercount the rest.
+ */
+export async function fetchReportResultOptions(input: {
+  brandId: string;
+}): Promise<
+  | { current: string | null; defaultKey: string; options: ReportResultOption[] }
+  | { ok: false; error: string }
+> {
+  await requireAdmin();
+  const brand = (await resolveBrands()).find((b) => b.view.id === input.brandId);
+  if (!brand) return { ok: false, error: "Client not found" };
+
+  const families = KEY_RESULT_OPTIONS.map((o) => {
+    const source = portalColumn(o.key)?.source;
+    return source?.kind === "event" ? source.family : null;
+  });
+  const counts = KEY_RESULT_OPTIONS.map(() => 0);
+  const ids = brand.shownCampaignIds;
+  if (ids.length > 0) {
+    const days = await db
+      .select({ actions: schema.insightsDaily.actions })
+      .from(schema.insightsDaily)
+      .where(
+        and(
+          eq(schema.insightsDaily.level, "campaign"),
+          inArray(schema.insightsDaily.entityId, ids),
+          gte(schema.insightsDaily.date, windowStart(RESULT_VOLUME_DAYS)),
+        ),
+      );
+    for (const day of days) {
+      const list = (day.actions as { action_type: string; value: string }[] | null) ?? [];
+      if (list.length === 0) continue;
+      const sums = new Map<string, number>();
+      for (const a of list)
+        sums.set(a.action_type, (sums.get(a.action_type) ?? 0) + Number(a.value));
+      families.forEach((family, i) => {
+        if (family) counts[i] += familyCount(sums, family);
+      });
+    }
+  }
+
+  return {
+    current: brand.view.reportResultMetric,
+    defaultKey: DEFAULT_KEY_RESULT,
+    options: KEY_RESULT_OPTIONS.map((o, i) => ({ ...o, count: counts[i] })).sort(
+      (a, b) => b.count - a.count,
+    ),
+  };
 }
 
 /**
@@ -395,6 +472,7 @@ export async function resolveBrands(): Promise<ResolvedBrand[]> {
           name: b.name,
           pageName: b.pageName,
           pageAvatarUrl: b.pageAvatarUrl,
+          reportResultMetric: b.reportResultMetric,
           commissionTimeline: effectiveTimeline(
             { brand: commissions.brand.get(b.id) },
             PORTAL_DEFAULT_COMMISSION,
@@ -447,6 +525,11 @@ export interface UpsertBrandInput {
    */
   pageName?: string | null;
   pageAvatarUrl?: string | null;
+  /**
+   * The client's Key result in reports: a `KEY_RESULT_METRICS` key, `null` = the default
+   * (purchases), absent = unchanged.
+   */
+  reportResultMetric?: string | null;
 }
 
 /** Facebook's own limit on a page name, so a preview never shows a name Meta would refuse. */
@@ -504,6 +587,10 @@ export async function upsertBrand(
   const typedName = input.name?.trim() || null;
   const page = pageFields(input);
   if ("error" in page) return { ok: false, error: page.error };
+  const metric = input.reportResultMetric;
+  if (metric && !KEY_RESULT_METRICS.some((m) => m.key === metric)) {
+    return { ok: false, error: `"${metric}" can't be a key result` };
+  }
 
   const [client] = await db
     .select({ id: schema.clients.id, name: schema.clients.name })
@@ -525,6 +612,7 @@ export async function upsertBrand(
     const fields: Partial<typeof schema.brands.$inferInsert> = {
       clientId: input.clientId,
       ...page.fields,
+      ...(metric === undefined ? {} : { reportResultMetric: metric || null }),
     };
     if (typedName) fields.name = typedName;
     if (selection !== undefined) fields.projectIds = selection;
@@ -541,6 +629,7 @@ export async function upsertBrand(
     name,
     projectIds: selection ?? null,
     ...page.fields,
+    reportResultMetric: metric || null,
   });
   await audit("portal.brand.create", `${name} (${id})`);
   return { ok: true, id };
@@ -804,6 +893,13 @@ export interface CampaignPresentationView {
   effectiveName: string;
   source: "meta" | "custom";
   hidden: boolean;
+  /** The admin's report section (`portal_campaigns.report_group`), or null when it has none. */
+  reportGroup: string | null;
+  /**
+   * The section client reports file it under: `reportGroup`, else `effectiveName`. Campaigns of one
+   * Brand whose effective groups match (trimmed, case-blind) report as one ("Campaign group").
+   */
+  effectiveGroup: string;
   /** Empty for a name that is fine as-is. See `src/portal/name-review.ts`. */
   flags: NameFlag[];
   /** The other client's name when `mentions-other-client` fired, so the row can say who. */
@@ -844,6 +940,7 @@ export async function fetchCampaignPresentation(
         campaignId: schema.portalCampaigns.campaignId,
         alias: schema.portalCampaigns.alias,
         hidden: schema.portalCampaigns.hidden,
+        reportGroup: schema.portalCampaigns.reportGroup,
         updatedAt: schema.portalCampaigns.updatedAt,
       })
       .from(schema.portalCampaigns),
@@ -861,6 +958,7 @@ export async function fetchCampaignPresentation(
     .map((c): CampaignPresentationView => {
       const row = overrideBy.get(c.id);
       const alias = row?.alias?.trim() || null;
+      const reportGroup = row?.reportGroup?.trim() || null;
       const review = reviewName(c.name, ownership.ownerOf(c), tokens);
       return {
         campaignId: c.id,
@@ -870,6 +968,8 @@ export async function fetchCampaignPresentation(
         effectiveName: alias ?? c.name,
         source: alias ? "custom" : "meta",
         hidden: row?.hidden ?? false,
+        reportGroup,
+        effectiveGroup: reportGroup ?? alias ?? c.name,
         // An override replaces the name, so the Meta name's problems stop being the client's
         // problem — except naming another client, which an operator should still be told about
         // because the Meta-side name is what the media buyer sees and it is still wrong there.
@@ -883,12 +983,16 @@ export async function fetchCampaignPresentation(
     );
 }
 
+/** Longest report group an admin may set — a section heading, not a sentence. */
+const REPORT_GROUP_MAX = 120;
+
 /**
- * Override a campaign's client-facing name, or hide it.
+ * Override a campaign's client-facing name, or hide it, or file it under a report section.
  *
  * `alias: null` clears the override and falls back to Meta's name — it no longer withdraws the
  * campaign, because the Meta name is the default. `hidden: true` is the only way to keep a
- * campaign out of the portal.
+ * campaign out of the portal. `reportGroup`: omitted = unchanged (so a rename never moves a
+ * campaign between sections), null or blank = back to its name.
  *
  * The campaign id is checked against `campaigns` — the column has no FK, so a typo would otherwise
  * be stored as a row that can never match anything.
@@ -897,6 +1001,7 @@ export async function upsertCampaignPresentation(input: {
   campaignId: string;
   alias: string | null;
   hidden: boolean;
+  reportGroup?: string | null;
 }): Promise<{ ok: boolean; error?: string }> {
   const user = await requireAdmin();
   const [campaign] = await db
@@ -906,10 +1011,16 @@ export async function upsertCampaignPresentation(input: {
   if (!campaign) return { ok: false, error: `Unknown campaign "${input.campaignId}"` };
 
   const alias = input.alias?.trim() || null;
+  const reportGroup =
+    input.reportGroup === undefined ? undefined : input.reportGroup?.trim() || null;
+  if (reportGroup && reportGroup.length > REPORT_GROUP_MAX) {
+    return { ok: false, error: `Keep the report group under ${REPORT_GROUP_MAX} characters` };
+  }
   const row = {
     campaignId: input.campaignId,
     alias,
     hidden: input.hidden,
+    ...(reportGroup === undefined ? {} : { reportGroup }),
     updatedBy: user.id,
     updatedAt: new Date(),
   };
@@ -921,6 +1032,7 @@ export async function upsertCampaignPresentation(input: {
       set: {
         alias: row.alias,
         hidden: row.hidden,
+        ...(reportGroup === undefined ? {} : { reportGroup }),
         updatedBy: row.updatedBy,
         updatedAt: row.updatedAt,
       },
@@ -928,7 +1040,13 @@ export async function upsertCampaignPresentation(input: {
 
   await audit(
     "portal.campaign.presentation",
-    `${input.campaignId}: ${alias ? `"${alias}"` : "no alias"}${input.hidden ? ", hidden" : ""}`,
+    `${input.campaignId}: ${alias ? `"${alias}"` : "no alias"}${input.hidden ? ", hidden" : ""}${
+      reportGroup === undefined
+        ? ""
+        : reportGroup
+          ? `, report group "${reportGroup}"`
+          : ", own report group"
+    }`,
   );
   return { ok: true };
 }

@@ -109,6 +109,7 @@ const brand = (id: string, commission: number | null): ScopedBrand => ({
   pageName: null,
   pageAvatarUrl: null,
   commission: since(commission),
+  reportResultMetric: null,
   accountIds: [],
 });
 
@@ -132,6 +133,7 @@ const scopeOf = (
   brands,
   campaignIds: Object.keys(placement),
   aliasOf: new Map(Object.keys(placement).map((id) => [id, id])),
+  reportGroupOf: new Map(),
   brandOf: new Map(Object.entries(placement).map(([id, p]) => [id, p.brand])),
   groupOf: new Map(
     Object.entries(placement).flatMap(([id, p]) => (p.group ? [[id, `owner:${p.group}`]] : [])),

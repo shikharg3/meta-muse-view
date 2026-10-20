@@ -35,6 +35,13 @@ export const reportConfig = z.object({
     .refine((keys) => keys.length > 0, "Pick at least one column."),
   breakdown: z.enum(PORTAL_REPORT_BREAKDOWN_KEYS),
   granularity: z.enum(["range", "day", "week"]),
+  /**
+   * How a daily or weekly report is laid out: one table, or a section per row label with its own
+   * Total (`PortalReport.sections`). Defaulted, so configurations saved before it still parse.
+   */
+  layout: z.enum(["table", "sections"]).default("table"),
+  /** The CSV export: bare numbers a spreadsheet can sum, or the figures as the page shows them. */
+  csvFormat: z.enum(["plain", "formatted"]).default("plain"),
 });
 export type ReportConfig = z.infer<typeof reportConfig>;
 

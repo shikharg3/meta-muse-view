@@ -1,6 +1,6 @@
 import { and, eq, gte, inArray, isNotNull, lte, ne, or, sql, type SQL } from "drizzle-orm";
 import { db, schema } from "@/db/client";
-import { type DateWindow } from "@/lib/range";
+import { addDays, type DateWindow } from "@/lib/range";
 import { bucketFor, bucketLabel, type TimeIncrement } from "@/lib/time-increment";
 import { currentPortalActor } from "@/portal/context";
 import {
@@ -14,8 +14,11 @@ import {
   breakdownOf,
   columnLeaves,
   DEFAULT_PORTAL_REPORT_COLUMNS,
+  expandKeyResults,
   isDedupedField,
   isStructureBreakdown,
+  KEY_RESULT_METRICS,
+  keyResultMetric,
   knownColumnKeys,
   portalColumn,
   type ColumnKind,
@@ -29,16 +32,10 @@ import {
   portalBrandOf,
   portalBrands,
   portalScope,
+  reportGroupName,
   type PortalScope,
 } from "@/portal/scope";
 import { familyCount, familyValue } from "@/server/agg";
-import {
-  isReachSpec,
-  resultCount,
-  resultSpec,
-  unanimousEvent,
-  type ResultSpec,
-} from "@/server/creative";
 
 /**
  * The client's report builder.
@@ -104,9 +101,21 @@ export interface PortalReport {
    * whole report could pick a variant some campaigns never fire and drop their counts.
    */
   totals: Record<string, number | null> | null;
+  /**
+   * Only when `sections` was asked for on a split (day/week) report: one entry per row label, its
+   * whole-window figures folded here for the same reason as `totals`, largest spend first. The rows
+   * then hold every period of the window for every label, zero where it had no delivery.
+   */
+  sections?: PortalReportSection[];
   range: { since: string; until: string; days: number };
   /** Client-facing caveats: columns shown as — and why, a row cap. */
   notes: string[];
+}
+
+export interface PortalReportSection {
+  /** A `PortalReportRow.label`: the section is every row carrying it. */
+  label: string;
+  totals: Record<string, number | null>;
 }
 
 export interface PortalReportRequest {
@@ -114,8 +123,13 @@ export interface PortalReportRequest {
   campaignIds?: string[];
   breakdown: PortalReportBreakdown;
   granularity: PortalReportGranularity;
-  /** Catalog keys. Unknown keys are dropped; none left (or none given) means the defaults. */
+  /**
+   * Catalog keys. Unknown keys are dropped; none left (or none given) means the defaults. The Key
+   * result stand-ins (`results`, `cost_per_result`) become each client's chosen metric.
+   */
   columns?: readonly string[];
+  /** Lay a split report out by row label: zero-fill every period and return `sections`. */
+  sections?: boolean;
 }
 
 /** The granularity in the units `bucketFor` already speaks — Meta's `time_increment`. */
@@ -130,7 +144,10 @@ const MAX_REPORT_ROWS = 2000;
 
 // ── segments: the location, audience, delivery and time breakdowns ────────────────────────────
 
-type SegmentBreakdown = Exclude<PortalReportBreakdown, "total" | "campaign" | "adset" | "ad">;
+type SegmentBreakdown = Exclude<
+  PortalReportBreakdown,
+  "total" | "campaign" | "group" | "adset" | "ad"
+>;
 
 /** A Meta token in words: the table's wording, else "some_token" → "Some token". */
 function word(table: Record<string, string>, token: string): string {
@@ -308,8 +325,6 @@ const leafId = (leaf: ColumnLeaf): string => {
       return `${leaf.measure === "count" ? "e" : "ev"}:${leaf.family}`;
     case "action":
       return `a:${leaf.measure}:${leaf.type}`;
-    case "result":
-      return "r";
   }
 };
 
@@ -328,11 +343,8 @@ export interface ReportPlan {
   dedupSlots: readonly number[];
   /** Field → its slot in `dedupSlots`. */
   slotOf: ReadonlyMap<string, number>;
-  /** The slot holding results of reach-objective campaigns (results ARE reach there), or -1. */
-  resultReachSlot: number;
   actions: boolean;
   actionValues: boolean;
-  results: boolean;
   /** Client-facing: which requested columns this breakdown shows as —. */
   notes: string[];
 }
@@ -388,7 +400,6 @@ export function planReport(
   const dedupFields = [...scalarIndex.keys()].filter(
     (f) => isDedupedField(f) && byId.has(`s:${f}`),
   );
-  const results = byId.has("r");
 
   const notes = unrecordedNote(
     columns.filter((_, i) => !available[i]).map((c) => c.label),
@@ -404,17 +415,12 @@ export function planReport(
     scalarIndex,
     dedupSlots: dedupFields.map((f) => scalarIndex.get(f) ?? 0),
     slotOf: new Map(dedupFields.map((f, i) => [f, i])),
-    resultReachSlot: results ? dedupFields.length : -1,
     actions: leaves.some(
-      (l) =>
-        l.kind === "result" ||
-        (l.kind === "event" && l.measure === "count") ||
-        (l.kind === "action" && l.measure === "count"),
+      (l) => (l.kind === "event" || l.kind === "action") && l.measure === "count",
     ),
     actionValues: leaves.some(
       (l) => (l.kind === "event" || l.kind === "action") && l.measure === "value",
     ),
-    results,
     notes,
   };
 }
@@ -454,8 +460,6 @@ interface Acc {
   /** action_type → summed count / value — the inputs `familyCount` / `familyValue` expect. */
   events: Map<string, number>;
   eventValues: Map<string, number>;
-  /** Results of campaigns whose result is an action (reach-objective ones live in a slot). */
-  results: number;
 }
 
 const newAcc = (plan: ReportPlan): Acc => ({
@@ -463,7 +467,6 @@ const newAcc = (plan: ReportPlan): Acc => ({
   days: new Map(),
   events: new Map(),
   eventValues: new Map(),
-  results: 0,
 });
 
 const num = (v: unknown): number => Number(v) || 0;
@@ -493,37 +496,16 @@ function sumInto(m: Map<string, number>, list: readonly ActionEntry[] | null): v
   for (const a of list ?? []) m.set(a.action_type, (m.get(a.action_type) ?? 0) + num(a.value));
 }
 
-function fold(
-  acc: Acc,
-  row: SourceRow,
-  spend: number,
-  plan: ReportPlan,
-  spec: ResultSpec | undefined,
-): void {
+function fold(acc: Acc, row: SourceRow, spend: number, plan: ReportPlan): void {
   for (let i = 0; i < acc.scalars.length; i++) acc.scalars[i] += rowScalar(row, spend, i);
-  foldPeaks(acc, row, plan, spec);
+  foldPeaks(acc, row, plan);
   if (plan.actions) sumInto(acc.events, row.actions);
   if (plan.actionValues) sumInto(acc.eventValues, row.actionValues);
-  if (plan.results && spec && !isReachSpec(spec)) {
-    const actions = row.actions ?? [];
-    // The row's own first-present variant, as `resultCount` reads it everywhere else.
-    acc.results += resultCount(spec, (type) => {
-      let found = false;
-      let sum = 0;
-      for (const a of actions) {
-        if (a.action_type === type) {
-          found = true;
-          sum += num(a.value);
-        }
-      }
-      return found ? sum : undefined;
-    });
-  }
 }
 
 /** The de-duplicated slots alone: a row's day, per entity, for the peak-day convention. */
-function foldPeaks(acc: Acc, row: SourceRow, plan: ReportPlan, spec: ResultSpec | undefined): void {
-  const slots = plan.dedupSlots.length + (plan.resultReachSlot >= 0 ? 1 : 0);
+function foldPeaks(acc: Acc, row: SourceRow, plan: ReportPlan): void {
+  const slots = plan.dedupSlots.length;
   if (slots === 0) return;
   let byDate = acc.days.get(row.entityId);
   if (!byDate) {
@@ -536,10 +518,7 @@ function foldPeaks(acc: Acc, row: SourceRow, plan: ReportPlan, spec: ResultSpec 
     byDate.set(row.date, day);
   }
   // Spend is never de-duplicated, so the marked-up figure is not needed here.
-  for (let k = 0; k < plan.dedupSlots.length; k++) day[k] += rowScalar(row, 0, plan.dedupSlots[k]);
-  if (plan.resultReachSlot >= 0 && spec && isReachSpec(spec)) {
-    day[plan.resultReachSlot] += row.reach;
-  }
+  for (let k = 0; k < slots; k++) day[k] += rowScalar(row, 0, plan.dedupSlots[k]);
 }
 
 /**
@@ -563,7 +542,7 @@ function peakSums(acc: Acc, slots: number): Float64Array {
  * `people` — the bucket itself, except for a total taken from campaign-level days.
  */
 function leafValues(acc: Acc, plan: ReportPlan, people: Acc = acc): Map<string, number> {
-  const peaks = peakSums(people, plan.dedupSlots.length + (plan.resultReachSlot >= 0 ? 1 : 0));
+  const peaks = peakSums(people, plan.dedupSlots.length);
   const out = new Map<string, number>();
   for (const leaf of plan.leaves) {
     let v: number;
@@ -581,9 +560,6 @@ function leafValues(acc: Acc, plan: ReportPlan, people: Acc = acc): Map<string, 
         break;
       case "action":
         v = (leaf.measure === "count" ? acc.events : acc.eventValues).get(leaf.type) ?? 0;
-        break;
-      case "result":
-        v = acc.results + (plan.resultReachSlot >= 0 ? peaks[plan.resultReachSlot] : 0);
         break;
     }
     out.set(leafId(leaf), v ?? 0);
@@ -648,7 +624,13 @@ export interface AssembleInput {
   /** Groups reported even with no delivery (named campaigns on a whole-range structure report). */
   seeds: readonly string[];
   periodOf: (date: string) => string | null;
-  resultSpecOf: (campaignId: string) => ResultSpec;
+  /**
+   * Every period label of the window. Given, each group that has a row gets one for EVERY period —
+   * a day without delivery as a zero row, so a section lists each day rather than skipping some.
+   */
+  fillPeriods?: readonly string[];
+  /** Also fold each group over the whole window, for `PortalReport.sections`. */
+  sections?: boolean;
   /** What tells two groups with the same label apart (an ad set's campaign alias). */
   contextOf?: (group: string) => string | undefined;
   /**
@@ -710,7 +692,7 @@ const readsAny = (plan: ReportPlan, fields: Set<string>): boolean[] =>
  */
 export function assembleReport(
   input: AssembleInput,
-): Pick<PortalReport, "rows" | "totals" | "notes"> {
+): Pick<PortalReport, "rows" | "totals" | "notes" | "sections"> {
   const { plan, rows, marked, labelOf } = input;
   const buckets = new Map<string, Bucket>();
   /** NUL joins the key parts: neither a group nor a bucket label can contain it. */
@@ -725,31 +707,35 @@ export function assembleReport(
   };
   for (const group of input.seeds) if (labelOf.has(group)) bucketAt(group, null);
 
-  const specs = new Map<string, ResultSpec>();
-  const specOf = (campaignId: string): ResultSpec | undefined => {
-    if (!plan.results) return undefined;
-    let spec = specs.get(campaignId);
-    if (!spec) {
-      spec = input.resultSpecOf(campaignId);
-      specs.set(campaignId, spec);
-    }
-    return spec;
-  };
-
   const total = newAcc(plan);
+  // A section is one group over every period: an accumulator of its own, so its Total row takes
+  // its own peaks (reach) instead of adding daily ones up.
+  const sectionAccs = input.sections ? new Map<string, Acc>() : null;
   const labelled = (row: SourceRow): boolean => labelOf.has(row.group);
   rows.forEach((row, i) => {
     if (!labelled(row)) return;
-    const spec = specOf(row.campaignId);
     const spend = marked[i].spend;
-    fold(bucketAt(row.group, input.periodOf(row.date)).acc, row, spend, plan, spec);
-    fold(total, row, spend, plan, spec);
+    fold(bucketAt(row.group, input.periodOf(row.date)).acc, row, spend, plan);
+    fold(total, row, spend, plan);
+    if (sectionAccs) {
+      let acc = sectionAccs.get(row.group);
+      if (!acc) {
+        acc = newAcc(plan);
+        sectionAccs.set(row.group, acc);
+      }
+      fold(acc, row, spend, plan);
+    }
   });
+  if (input.fillPeriods) {
+    for (const group of new Set([...buckets.values()].map((b) => b.group))) {
+      for (const period of input.fillPeriods) bucketAt(group, period);
+    }
+  }
 
   let people = total;
   if (input.campaignDays) {
     people = newAcc(plan);
-    for (const day of input.campaignDays) foldPeaks(people, day, plan, specOf(day.campaignId));
+    for (const day of input.campaignDays) foldPeaks(people, day, plan);
   }
 
   const rowGaps = readsAny(plan, unstoredExtras(plan, rows, labelled));
@@ -778,13 +764,23 @@ export function assembleReport(
     return context ? `${label} · ${context}` : label;
   };
 
+  // Event counts in a total are the sum of its rows' counts, each row having resolved its own Meta
+  // variant (see `PortalReport.totals`) — for the whole report and for each section alike.
   const familySums = new Map<string, number>();
+  const sectionFamilySums = new Map<string, Map<string, number>>();
   const all = [...buckets.values()].map((b) => {
     const leaves = leafValues(b.acc, plan);
+    let ofSection = sectionFamilySums.get(b.group);
+    if (sectionAccs && !ofSection) {
+      ofSection = new Map();
+      sectionFamilySums.set(b.group, ofSection);
+    }
     for (const leaf of plan.leaves) {
       if (leaf.kind !== "event") continue;
       const id = leafId(leaf);
-      familySums.set(id, (familySums.get(id) ?? 0) + (leaves.get(id) ?? 0));
+      const v = leaves.get(id) ?? 0;
+      familySums.set(id, (familySums.get(id) ?? 0) + v);
+      ofSection?.set(id, (ofSection.get(id) ?? 0) + v);
     }
     const label = labelFor(b.group);
     return {
@@ -817,9 +813,25 @@ export function assembleReport(
     totals = metricsOf(plan, totalShown, leaves);
   }
 
+  const sections = sectionAccs
+    ? [...sectionAccs]
+        .map(([group, acc]) => {
+          const leaves = leafValues(acc, plan);
+          for (const [id, sum] of sectionFamilySums.get(group) ?? []) leaves.set(id, sum);
+          return {
+            label: labelFor(group),
+            totals: metricsOf(plan, shown, leaves),
+            spend: leaves.get("s:spend") ?? 0,
+          };
+        })
+        .sort((a, b) => b.spend - a.spend || a.label.localeCompare(b.label))
+        .map(({ label, totals: figures }) => ({ label, totals: figures }))
+    : undefined;
+
   return {
     rows: kept.map(({ label, period, metrics }) => ({ label, period, metrics })),
     totals,
+    ...(sections ? { sections } : {}),
     notes: [
       ...unrecordedNote(
         plan.columns.filter((_, i) => plan.available[i] && !shown[i]).map((c) => c.label),
@@ -962,6 +974,66 @@ async function dailyRows(
   });
 }
 
+/** NUL joins a Campaign group key's parts: neither a brand id nor a name contains it. */
+const GROUP_KEY_SEP = "\u0000";
+
+/**
+ * Which group each campaign's rows are reported under on the three campaign-level breakdowns, and
+ * what each group reads as.
+ *
+ * - Brand: its portal brand.
+ * - Campaign: the campaign itself, labelled with its client-facing name.
+ * - Campaign group: its report section (`reportGroupName` — an admin's group, else its name),
+ *   within its portal brand. Names are matched trimmed and case-blind, so "Casino" and "casino "
+ *   are one section; it reads as the alphabetically first spelling, so the label cannot change
+ *   with database order. Two brands' sections of the same name stay apart and are told apart by
+ *   brand (`contextOf`) — a client's two brands are two businesses, not one line.
+ */
+export function campaignGrouping(
+  scope: PortalScope,
+  breakdown: "total" | "campaign" | "group",
+  campaignIds: readonly string[],
+): {
+  groupOf: Map<string, string>;
+  labelOf: Map<string, string>;
+  contextOf?: (group: string) => string | undefined;
+} {
+  const groupOf = new Map<string, string>();
+  const labelOf = new Map<string, string>();
+  if (breakdown === "total") {
+    for (const b of portalBrands(scope)) labelOf.set(b.id, b.name);
+    for (const id of campaignIds) {
+      const brand = portalBrandOf(scope, id);
+      if (brand !== undefined) groupOf.set(id, brand);
+    }
+    return { groupOf, labelOf };
+  }
+  if (breakdown === "campaign") {
+    for (const id of campaignIds) {
+      const alias = scope.aliasOf.get(id);
+      if (alias === undefined) continue;
+      groupOf.set(id, id);
+      labelOf.set(id, alias);
+    }
+    return { groupOf, labelOf };
+  }
+  for (const id of campaignIds) {
+    const name = reportGroupName(scope, id)?.trim();
+    const brand = portalBrandOf(scope, id);
+    if (!name || brand === undefined) continue;
+    const key = `${brand}${GROUP_KEY_SEP}${name.toLowerCase().replace(/\s+/g, " ")}`;
+    groupOf.set(id, key);
+    const seen = labelOf.get(key);
+    if (seen === undefined || name.localeCompare(seen) < 0) labelOf.set(key, name);
+  }
+  const brandName = new Map(portalBrands(scope).map((b) => [b.id, b.name]));
+  return {
+    groupOf,
+    labelOf,
+    contextOf: (group) => brandName.get(group.slice(0, group.indexOf(GROUP_KEY_SEP))),
+  };
+}
+
 /**
  * The breakdown's rows for `campaignIds` (already inside the scope), each mapped to its campaign
  * and group, with the labels its groups read as. Every row is checked against the scope again here.
@@ -975,31 +1047,22 @@ async function readSource(
   const allowed = new Set(campaignIds);
   const breakdown = plan.breakdown;
 
-  if (breakdown === "total" || breakdown === "campaign") {
-    const byBrand = breakdown === "total";
-    const labelOf = new Map<string, string>();
-    if (byBrand) for (const b of portalBrands(scope)) labelOf.set(b.id, b.name);
-    else {
-      for (const id of campaignIds) {
-        const alias = scope.aliasOf.get(id);
-        if (alias !== undefined) labelOf.set(id, alias);
-      }
-    }
-    const groupOf = (id: string): string | undefined =>
-      byBrand ? portalBrandOf(scope, id) : scope.aliasOf.has(id) ? id : undefined;
+  if (breakdown === "total" || breakdown === "campaign" || breakdown === "group") {
+    const keyOf = campaignGrouping(scope, breakdown, campaignIds);
     const days = await dailyRows("campaign", inArray(I.entityId, campaignIds), w, plan);
     const rows: SourceRow[] = [];
     for (const d of days) {
-      const group = allowed.has(d.entityId) ? groupOf(d.entityId) : undefined;
+      const group = allowed.has(d.entityId) ? keyOf.groupOf.get(d.entityId) : undefined;
       if (group !== undefined) rows.push({ ...d, campaignId: d.entityId, group });
     }
     return {
       rows,
-      labelOf,
+      labelOf: keyOf.labelOf,
       groupsOf: (id) => {
-        const group = groupOf(id);
+        const group = keyOf.groupOf.get(id);
         return group === undefined ? [] : [group];
       },
+      contextOf: keyOf.contextOf,
     };
   }
 
@@ -1148,30 +1211,26 @@ async function readCampaignDays(
 }
 
 /**
- * Each campaign's result spec — the event its ad sets optimise for, else its objective's — loaded
- * only when a results column was asked for.
+ * The Key result metrics of the clients behind `campaignIds`, in catalog order: what the Key result
+ * stand-ins become (`expandKeyResults`). Never empty, so an empty report still names its columns.
  */
-async function resultSpecs(campaignIds: string[]): Promise<Map<string, ResultSpec>> {
-  const C = schema.campaigns;
-  const [campaigns, sets] = await Promise.all([
-    db.select({ id: C.id, objective: C.objective }).from(C).where(inArray(C.id, campaignIds)),
-    db
-      .select({
-        campaignId: S.campaignId,
-        event: sql<string | null>`${S.promotedObject}->>'custom_event_type'`,
-      })
-      .from(S)
-      .where(inArray(S.campaignId, campaignIds)),
-  ]);
-  const events = new Map<string, (string | null)[]>();
-  for (const s of sets) {
-    const list = events.get(s.campaignId);
-    if (list) list.push(s.event);
-    else events.set(s.campaignId, [s.event]);
-  }
-  return new Map(
-    campaigns.map((c) => [c.id, resultSpec(c.objective, unanimousEvent(events.get(c.id) ?? []))]),
+function keyResultsOf(scope: PortalScope, campaignIds: readonly string[]): string[] {
+  const stored = new Map(scope.brands.map((b) => [b.id, b.reportResultMetric]));
+  const chosen = new Set(
+    campaignIds.map((id) => keyResultMetric(stored.get(scope.brandOf.get(id) ?? ""))),
   );
+  if (chosen.size === 0) chosen.add(keyResultMetric(null));
+  return KEY_RESULT_METRICS.map((m) => m.key).filter((k) => chosen.has(k));
+}
+
+/** Every day of the window, as `periodOf` labels it, once each and in order. */
+function windowPeriods(w: DateWindow, periodOf: (date: string) => string | null): string[] {
+  const out: string[] = [];
+  for (let d = w.since; d <= w.until; d = addDays(d, 1)) {
+    const p = periodOf(d);
+    if (p !== null && out[out.length - 1] !== p) out.push(p);
+  }
+  return out;
 }
 
 /** Build the report for an already-resolved scope, at each campaign's recorded commission. */
@@ -1180,13 +1239,6 @@ export async function buildRows(
   w: DateWindow,
   req: PortalReportRequest,
 ): Promise<PortalReport> {
-  const plan = planReport(req.breakdown, req.columns);
-  const shell = {
-    columns: plan.columns.map(({ key, label, kind }) => ({ key, label, kind })),
-    dimension: { key: req.breakdown, label: breakdownOf(req.breakdown).label },
-    range: { since: w.since, until: w.until, days: w.days },
-  };
-
   // The requested campaigns are a FILTER over the resolved scope, never a lookup: an id the caller
   // has no claim to contributes nothing instead of widening anything. Absent or empty = all of it.
   // A campaign with no brand has no commission rate either, so it is out too.
@@ -1194,20 +1246,40 @@ export async function buildRows(
   const campaignIds = scope.campaignIds.filter(
     (id) => (wanted.size === 0 || wanted.has(id)) && scope.brandOf.has(id),
   );
-  if (campaignIds.length === 0) return { ...shell, rows: [], totals: null, notes: plan.notes };
 
-  // The total's de-duplicated counts always come from campaign days (`assembleReport`). The Brand
-  // and Campaign breakdowns read campaign days anyway; the others read them once more, selecting
+  const plan = planReport(
+    req.breakdown,
+    expandKeyResults(req.columns ?? [], keyResultsOf(scope, campaignIds)),
+  );
+  const shell = {
+    columns: plan.columns.map(({ key, label, kind }) => ({ key, label, kind })),
+    dimension: { key: req.breakdown, label: breakdownOf(req.breakdown).label },
+    range: { since: w.since, until: w.until, days: w.days },
+  };
+  // Sections lay a split report out by label; over the whole range each label is one row already.
+  const sections = req.sections === true && req.granularity !== "range";
+  if (campaignIds.length === 0) {
+    return {
+      ...shell,
+      rows: [],
+      totals: null,
+      ...(sections ? { sections: [] } : {}),
+      notes: plan.notes,
+    };
+  }
+
+  // The total's de-duplicated counts always come from campaign days (`assembleReport`). The
+  // campaign-level breakdowns read campaign days anyway; the others read them once more, selecting
   // only the de-duplicated fields.
   const fromCampaignDays =
     req.breakdown !== "total" &&
     req.breakdown !== "campaign" &&
-    (plan.dedupSlots.length > 0 || plan.resultReachSlot >= 0);
+    req.breakdown !== "group" &&
+    plan.dedupSlots.length > 0;
 
-  const [source, commissions, specs, campaignDays] = await Promise.all([
+  const [source, commissions, campaignDays] = await Promise.all([
     readSource(scope, w, campaignIds, plan),
     loadCommissions(campaignIds),
-    plan.results ? resultSpecs(campaignIds) : Promise.resolve(new Map<string, ResultSpec>()),
     fromCampaignDays ? readCampaignDays(w, campaignIds, plan) : Promise.resolve(undefined),
   ]);
   const marked = markupRows(
@@ -1220,7 +1292,8 @@ export async function buildRows(
   // range. Asking about a specific campaign and getting nothing back reads as a failure rather than
   // as an answer, so its zeroes are the answer; a report nobody filtered is not a question about
   // specific campaigns. A split report seeds nothing — there is no question a day with no delivery
-  // answers — and a segment has no list of members to seed from.
+  // answers — and a segment has no list of members to seed from. A SECTIONED split report is the
+  // exception: each section lists every period, a quiet day as a zero row (`fillPeriods`).
   const seeds =
     wanted.size > 0 && req.granularity === "range" && isStructureBreakdown(req.breakdown)
       ? [...new Set(campaignIds.flatMap(source.groupsOf))]
@@ -1244,14 +1317,19 @@ export async function buildRows(
     labelOf: source.labelOf,
     seeds,
     periodOf,
-    resultSpecOf: (id) => specs.get(id) ?? resultSpec(null),
+    ...(sections ? { fillPeriods: windowPeriods(w, periodOf), sections: true } : {}),
     contextOf: source.contextOf,
     campaignDays,
     rankOf: isStructureBreakdown(req.breakdown)
       ? undefined
       : SEGMENTS[req.breakdown as SegmentBreakdown].rank,
   });
-  return { ...shell, ...assembled, notes: [...plan.notes, ...assembled.notes] };
+  return {
+    ...shell,
+    ...assembled,
+    ...(sections && !assembled.sections ? { sections: [] } : {}),
+    notes: [...plan.notes, ...assembled.notes],
+  };
 }
 
 /** The signed-in client's own report, over their own brands, at their own commission rates. */

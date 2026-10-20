@@ -27,7 +27,8 @@ import { idOnly, rangeSpec } from "../schemas";
  * sent" — absent, so there is no field a client could set, and none to read the agency's margin
  * back out of. `brandIds` and `campaignIds` are filters over the caller's resolved scope;
  * `breakdown` is the row axis, `granularity` the time axis and `columns` the catalog keys to show
- * (unknown keys are dropped; none left, or none sent, means the builder's defaults).
+ * (unknown keys are dropped; none left, or none sent, means the builder's defaults). `sections`
+ * lays a daily or weekly report out by row label (`PortalReport.sections`).
  */
 export const portalReport = defineOp({
   name: "portalReport",
@@ -38,6 +39,7 @@ export const portalReport = defineOp({
     breakdown: z.enum(PORTAL_REPORT_BREAKDOWN_KEYS),
     granularity: z.enum(["range", "day", "week"]),
     columns: z.array(z.string().max(100)).min(1).max(MAX_REPORT_COLUMNS).optional(),
+    sections: z.boolean().optional(),
   }),
   handler: (input) => fetchPortalReport(resolveWindow(input), input),
 });

@@ -81,6 +81,7 @@ const ANALYTICS_CONSOLE_OPS: ReadonlySet<string> = new Set([
   "listClients",
   "listDefaultCommission",
   "listPortalUsers",
+  "listReportResultOptions",
   "listRestrictions",
   "listUsers",
   "viewPortalAs",

@@ -49,11 +49,13 @@ const scopeWith = (schedules: {
       pageName: null,
       pageAvatarUrl: null,
       commission: schedules.brand ?? [],
+      reportResultMetric: null,
       accountIds: [],
     },
   ],
   campaignIds: ["c1"],
   aliasOf: new Map([["c1", "Campaign"]]),
+  reportGroupOf: new Map(),
   brandOf: new Map([["c1", "b1"]]),
   groupOf: new Map([["c1", "owner:g"]]),
   groups: new Map([

@@ -27,6 +27,7 @@ const client = (id: string, name: string): ScopedBrand => ({
   pageName: null,
   pageAvatarUrl: null,
   commission: [],
+  reportResultMetric: null,
   accountIds: [],
 });
 
@@ -54,6 +55,7 @@ const scope: PortalScope = {
   brands: [client("b1", "Acme Holdings")],
   campaignIds: Object.keys(placement),
   aliasOf: new Map(Object.keys(placement).map((id) => [id, `Alias ${id}`])),
+  reportGroupOf: new Map(),
   brandOf: new Map(Object.entries(placement).map(([id, p]) => [id, p.brand])),
   groupOf: new Map(
     Object.entries(placement).flatMap(([id, p]) => (p.group ? [[id, `owner:${p.group}`]] : [])),

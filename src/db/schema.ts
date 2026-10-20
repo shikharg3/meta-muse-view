@@ -915,6 +915,11 @@ export const brands = pgTable(
     // A stored account list would be a cache of a fact that changes upstream. See
     // `src/portal/brand-accounts.ts`.
     projectIds: jsonb("project_ids"), // string[] of Notion page ids, or NULL = all
+    // The metric client reports show as their "Key result" (and its cost), instead of Meta's
+    // objective-dependent Results: a portal report column key from `KEY_RESULT_METRICS`
+    // (`src/portal/report-columns.ts`). NULL = the default, purchases. Applied as additive DDL:
+    //   ALTER TABLE brands ADD COLUMN IF NOT EXISTS report_result_metric text;
+    reportResultMetric: text("report_result_metric"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index("brands_client_idx").on(t.clientId)],
@@ -1176,6 +1181,10 @@ export const portalCampaigns = pgTable("portal_campaigns", {
   campaignId: text("campaign_id").primaryKey(),
   alias: text("alias"), // client-facing override; null = fall back to campaigns.name
   hidden: boolean("hidden").notNull().default(false),
+  // The section client reports file the campaign under (the "Campaign group" breakdown). NULL = its
+  // client-facing name, so campaigns sharing a name report as one. Applied as additive DDL:
+  //   ALTER TABLE portal_campaigns ADD COLUMN IF NOT EXISTS report_group text;
+  reportGroup: text("report_group"),
   updatedBy: text("updated_by").references(() => users.id, { onDelete: "set null" }),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });

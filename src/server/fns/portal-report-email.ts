@@ -5,8 +5,8 @@ import type { ReportConfig } from "@/portal/report-schedule";
 import type { PortalReport, PortalReportColumn } from "./portal-report";
 
 /**
- * A scheduled portal report as an email: the figures in a table, and a button to the same report
- * in the portal, where the CSV and PDF exports live.
+ * A scheduled portal report as an email: the figures in a table, a button to the same report in
+ * the portal, and one that downloads it there as a CSV.
  *
  * Rendered here rather than in the function that sends it: this is where the report is typed, and
  * the function then forwards finished HTML it neither builds nor parses. Every figure is a cell
@@ -69,6 +69,12 @@ export interface ReportEmailInput {
   report: PortalReport;
   /** The same report, opened in the portal. */
   link: string;
+  /**
+   * `link` again, downloading the CSV as soon as the report opens. Base44's mail cannot carry an
+   * attachment, and a file stored for every send would hand client figures to anyone holding the
+   * URL; behind the portal's sign-in the CSV is the recipient's own.
+   */
+  csvLink: string;
   /** The Reports page, where the owner manages the schedule. */
   manageLink: string;
 }
@@ -78,49 +84,91 @@ const th = (s: string, align: "left" | "right") =>
 const td = (s: string, align: "left" | "right", strong = false) =>
   `<td style="padding:8px 10px;border-bottom:1px solid #eeeef4;text-align:${align};font:${strong ? "600 " : ""}13px Arial,sans-serif;color:#1f1f29;white-space:nowrap">${s}</td>`;
 
+/** A period label as the page shows it: "2026-10-12 → 2026-10-18" reads "12 Oct 2026 – 18 Oct 2026". */
+const periodText = (period: string | null): string => {
+  if (!period) return "";
+  const [from, to] = period.split(" → ");
+  return to ? windowLabel(from, to) : day(from);
+};
+
 export function renderReportEmail(input: ReportEmailInput): { subject: string; html: string } {
   const { config, report } = input;
   const cols = report.columns;
   const showPeriod = config.granularity !== "range";
   const dates = windowLabel(report.range.since, report.range.until);
   const subject = `${input.name} · ${dates}`;
+  const cells = (metrics: Record<string, number | null>, strong = false) =>
+    cols.map((c) => td(formatCell(c, metrics[c.key] ?? null), "right", strong));
 
-  const head = [
-    th(esc(report.dimension.label), "left"),
-    ...(showPeriod ? [th("Period", "left")] : []),
-    ...cols.map((c) => th(esc(c.label), "right")),
-  ].join("");
+  // Sections: a block per row label — its periods, then its own Total — as the client's CSV lays
+  // it out. Otherwise one table, a row per label and period.
+  const sections = showPeriod ? report.sections : undefined;
+  const head = sections
+    ? [
+        th(config.granularity === "week" ? "Week" : "Date", "left"),
+        ...cols.map((c) => th(esc(c.label), "right")),
+      ].join("")
+    : [
+        th(esc(report.dimension.label), "left"),
+        ...(showPeriod ? [th("Period", "left")] : []),
+        ...cols.map((c) => th(esc(c.label), "right")),
+      ].join("");
 
-  const shown = report.rows.slice(0, EMAIL_ROW_LIMIT);
-  const body = shown
-    .map(
-      (r) =>
+  const lines: string[] = [];
+  let shownSections = 0;
+  if (sections) {
+    for (const s of sections) {
+      if (lines.length >= EMAIL_ROW_LIMIT) break;
+      shownSections++;
+      lines.push(
+        `<tr><td colspan="${cols.length + 1}" style="padding:14px 10px 6px;font:600 13px Arial,sans-serif;color:#2b1a6b">${esc(s.label)}</td></tr>`,
+      );
+      const own = report.rows
+        .filter((r) => r.label === s.label)
+        .sort((a, b) => (a.period ?? "").localeCompare(b.period ?? ""));
+      for (const r of own)
+        lines.push(
+          `<tr>${[td(esc(periodText(r.period)), "left"), ...cells(r.metrics)].join("")}</tr>`,
+        );
+      lines.push(
+        `<tr style="background:#f6f6fa">${[td("Total", "left", true), ...cells(s.totals, true)].join("")}</tr>`,
+      );
+    }
+  } else {
+    for (const r of report.rows.slice(0, EMAIL_ROW_LIMIT)) {
+      lines.push(
         `<tr>${[
           td(esc(r.label), "left"),
           ...(showPeriod ? [td(esc(r.period ?? ""), "left")] : []),
-          ...cols.map((c) => td(formatCell(c, r.metrics[c.key] ?? null), "right")),
+          ...cells(r.metrics),
         ].join("")}</tr>`,
-    )
-    .join("");
+      );
+    }
+  }
 
   // A report of one row has no separate total — that row is the total (`buildRows`).
   const total = report.totals;
   const foot = total
-    ? `<tr style="background:#f6f6fa">${[
-        td("Total", "left", true),
-        ...(showPeriod ? [td(esc(`${report.range.since} → ${report.range.until}`), "left")] : []),
-        ...cols.map((c) => td(formatCell(c, total[c.key] ?? null), "right", true)),
+    ? `<tr style="background:#eeeef6">${[
+        td(sections ? "Overall total" : "Total", "left", true),
+        ...(showPeriod && !sections
+          ? [td(esc(`${report.range.since} → ${report.range.until}`), "left")]
+          : []),
+        ...cells(total, true),
       ].join("")}</tr>`
     : "";
 
   const table =
     report.rows.length === 0
       ? `<p style="margin:0 0 18px;padding:18px;border:1px dashed #d9d9e3;border-radius:10px;text-align:center;font:14px/1.5 Arial,sans-serif;color:#6b6b80">No delivery in this period.</p>`
-      : `<div style="overflow-x:auto;margin:0 0 14px"><table role="presentation" cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%"><thead><tr>${head}</tr></thead><tbody>${body}${foot}</tbody></table></div>`;
+      : `<div style="overflow-x:auto;margin:0 0 14px"><table role="presentation" cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%"><thead><tr>${head}</tr></thead><tbody>${lines.join("")}${foot}</tbody></table></div>`;
 
-  const more =
-    report.rows.length > shown.length
-      ? `<p style="margin:0 0 14px;font:13px/1.5 Arial,sans-serif;color:#6b6b80">Showing ${shown.length} of ${report.rows.length} rows. Open the report to see them all.</p>`
+  const more = sections
+    ? shownSections < sections.length
+      ? `<p style="margin:0 0 14px;font:13px/1.5 Arial,sans-serif;color:#6b6b80">Showing ${shownSections} of ${sections.length} sections. Open the report or download the CSV to see them all.</p>`
+      : ""
+    : report.rows.length > EMAIL_ROW_LIMIT
+      ? `<p style="margin:0 0 14px;font:13px/1.5 Arial,sans-serif;color:#6b6b80">Showing ${EMAIL_ROW_LIMIT} of ${report.rows.length} rows. Open the report or download the CSV to see them all.</p>`
       : "";
 
   // Caveats the report carries: columns this breakdown cannot supply ("—"), a row cap.
@@ -149,8 +197,8 @@ export function renderReportEmail(input: ReportEmailInput): { subject: string; h
     table,
     more,
     notes,
-    `<p style="margin:20px 0"><a href="${esc(input.link)}" style="display:inline-block;padding:12px 22px;border-radius:8px;background:#2b1a6b;color:#ffffff;font:600 15px Arial,sans-serif;text-decoration:none">Open report</a></p>`,
-    `<p style="margin:0 0 6px;font:12px/1.5 Arial,sans-serif;color:#8a8a9c">All money figures are in US dollars. Download the CSV or PDF from the report page.</p>`,
+    `<p style="margin:20px 0"><a href="${esc(input.link)}" style="display:inline-block;padding:12px 22px;border-radius:8px;background:#2b1a6b;color:#ffffff;font:600 15px Arial,sans-serif;text-decoration:none">Open report</a>&nbsp;&nbsp;<a href="${esc(input.csvLink)}" style="display:inline-block;padding:11px 20px;border-radius:8px;border:1px solid #2b1a6b;background:#ffffff;color:#2b1a6b;font:600 15px Arial,sans-serif;text-decoration:none">Download CSV</a></p>`,
+    `<p style="margin:0 0 6px;font:12px/1.5 Arial,sans-serif;color:#8a8a9c">All money figures are in US dollars. Download CSV opens the report in the portal and saves it as a spreadsheet; the PDF is on the report page.</p>`,
     `<p style="margin:0;font:12px/1.5 Arial,sans-serif;color:#8a8a9c">${esc(input.ownerName)} scheduled this report to arrive ${esc(input.cadence)}, and can change or stop it on the <a href="${esc(input.manageLink)}" style="color:#5b4bb7">Reports page</a>.</p>`,
     `</td></tr></table></div>`,
   ].join("");

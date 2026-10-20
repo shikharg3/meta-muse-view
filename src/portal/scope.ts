@@ -71,6 +71,11 @@ export interface ScopedBrand {
    * agency default throughout.
    */
   commission: DefaultCommissionPeriod[];
+  /**
+   * The report column key its "Key result" shows (`KEY_RESULT_METRICS`); null = the default.
+   * Chosen by an admin per client (`brands.report_result_metric`).
+   */
+  reportResultMetric: string | null;
   accountIds: string[];
 }
 
@@ -99,6 +104,11 @@ export interface PortalScope {
   campaignIds: string[];
   /** Client-facing name per visible campaign. Internal Meta names never appear here. */
   aliasOf: Map<string, string>;
+  /**
+   * The report section an admin filed a visible campaign under (`portal_campaigns.report_group`).
+   * Absent = its client-facing name — read both through `reportGroupName`.
+   */
+  reportGroupOf: Map<string, string>;
   /** Owning brand per visible campaign, for grouping and labelling. */
   brandOf: Map<string, string>;
   /**
@@ -116,6 +126,7 @@ const EMPTY_SCOPE = (actor: PortalActor): PortalScope => ({
   brands: [],
   campaignIds: [],
   aliasOf: new Map(),
+  reportGroupOf: new Map(),
   brandOf: new Map(),
   groupOf: new Map(),
   groups: new Map(),
@@ -381,6 +392,7 @@ async function brandScope(
       name: b.name,
       pageName: b.pageName,
       pageAvatarUrl: b.pageAvatarUrl,
+      reportResultMetric: b.reportResultMetric,
       accountIds: usable,
     };
     // Groups are formed over the owner's WHOLE board, so a Brand has the same members and name in
@@ -452,6 +464,7 @@ async function brandScope(
         campaignId: schema.portalCampaigns.campaignId,
         alias: schema.portalCampaigns.alias,
         hidden: schema.portalCampaigns.hidden,
+        reportGroup: schema.portalCampaigns.reportGroup,
       })
       .from(schema.portalCampaigns)
       .where(inArray(schema.portalCampaigns.campaignId, [...visible])),
@@ -461,13 +474,17 @@ async function brandScope(
   const override = new Map(presentation.map((p) => [p.campaignId, p]));
 
   const aliasOf = new Map<string, string>();
+  const reportGroupOf = new Map<string, string>();
   for (const id of visible) {
     const row = override.get(id);
     if (row?.hidden) continue; // the explicit opt-out, and now the only way to hide a campaign
     const name = row?.alias?.trim() || metaName.get(id)?.trim();
     // A campaign with neither an override nor a name on the Meta row has nothing to label it with,
     // so it stays out rather than rendering blank.
-    if (name) aliasOf.set(id, name);
+    if (!name) continue;
+    aliasOf.set(id, name);
+    const group = row?.reportGroup?.trim();
+    if (group) reportGroupOf.set(id, group);
   }
 
   const campaignIds = [...visible].filter((id) => aliasOf.has(id));
@@ -496,6 +513,7 @@ async function brandScope(
       .map((b) => ({ ...b, commission: commissions.brand.get(b.id) ?? [] })),
     campaignIds,
     aliasOf,
+    reportGroupOf,
     brandOf,
     groupOf,
     groups,
@@ -658,12 +676,15 @@ export function narrowToPortalBrands(
   });
   const brandOf = new Map<string, string>();
   const aliasOf = new Map<string, string>();
+  const reportGroupOf = new Map<string, string>();
   const groupOf = new Map<string, string>();
   for (const id of campaignIds) {
     const brandId = scope.brandOf.get(id);
     if (brandId !== undefined) brandOf.set(id, brandId);
     const alias = scope.aliasOf.get(id);
     if (alias !== undefined) aliasOf.set(id, alias);
+    const group = scope.reportGroupOf.get(id);
+    if (group !== undefined) reportGroupOf.set(id, group);
     const gid = scope.groupOf.get(id);
     if (gid !== undefined) groupOf.set(id, gid);
   }
@@ -674,11 +695,21 @@ export function narrowToPortalBrands(
     brands: scope.brands.filter((b) => clientIds.has(b.id)),
     campaignIds,
     aliasOf,
+    reportGroupOf,
     brandOf,
     groupOf,
     groups: new Map([...scope.groups].filter(([id]) => groupIds.has(id))),
   };
 }
+
+/**
+ * The report section a visible campaign is filed under: the admin's group, else its client-facing
+ * name — so campaigns that share a name report as one unless an admin files them elsewhere.
+ */
+export const reportGroupName = (
+  scope: Pick<PortalScope, "aliasOf" | "reportGroupOf">,
+  campaignId: string,
+): string | undefined => scope.reportGroupOf.get(campaignId) ?? scope.aliasOf.get(campaignId);
 
 /**
  * What a campaign-day is billed at when the campaign has no entry of its own in force that day,

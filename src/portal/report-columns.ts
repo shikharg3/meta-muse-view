@@ -64,10 +64,16 @@ export interface CatalogBreakdown {
   hint: string;
 }
 
+/**
+ * Where a portal column's value comes from. Never Meta's objective-dependent "result": the portal
+ * reports each client's admin-chosen Key result instead (`KEY_RESULT_METRICS`).
+ */
+export type PortalSource = Exclude<MetricSource, { kind: "result" }>;
+
 /** A column with where its value comes from. Server-side only: the op strips `source`. */
 export interface PortalColumnDef extends CatalogColumn {
   /** Derived dependencies name PORTAL column keys, never catalog-only ones. */
-  source: MetricSource;
+  source: PortalSource;
   /**
    * A derived column's denominator: the dependency whose 0 leaves the column undefined — a cost
    * per nothing, a rate of nothing — which the report answers null rather than a 0 that reads as
@@ -77,7 +83,7 @@ export interface PortalColumnDef extends CatalogColumn {
 }
 
 /** A source that reads a row rather than other columns. */
-export type ColumnLeaf = Exclude<MetricSource, { kind: "derived" }>;
+export type ColumnLeaf = Exclude<PortalSource, { kind: "derived" }>;
 
 // ── breakdowns ────────────────────────────────────────────────────────────────────────────────
 
@@ -85,6 +91,12 @@ export type ColumnLeaf = Exclude<MetricSource, { kind: "derived" }>;
 export const PORTAL_REPORT_BREAKDOWNS = [
   { key: "total", label: "Brand", group: "Structure", hint: "One row per brand" },
   { key: "campaign", label: "Campaign", group: "Structure", hint: "One row per campaign" },
+  {
+    key: "group",
+    label: "Campaign group",
+    group: "Structure",
+    hint: "One row per group of campaigns: campaigns with the same name count as one, and your account team can group others",
+  },
   {
     key: "adset",
     label: "Audience (ad set)",
@@ -195,7 +207,6 @@ export function suppliesLeaf(breakdown: PortalReportBreakdown, leaf: ColumnLeaf)
   if (breakdown === "hour") return !(leaf.kind === "scalar" && leaf.field === "reach");
   if (breakdown === "region") {
     switch (leaf.kind) {
-      case "result":
       case "action":
         return false;
       case "scalar":
@@ -361,7 +372,6 @@ const ENTRIES: Entry[] = [
       group: "conversions",
     },
   ],
-  ["results", "Results", "The action each campaign is set up to get, like purchases or leads"],
   ["leads", "Leads", "Leads from forms and your website"],
   ["landing_page_views", "Landing page views", "Times your landing page loaded after an ad click"],
   ["initiate_checkout", "Checkouts started", "Checkouts started after someone saw your ads"],
@@ -442,7 +452,6 @@ const ENTRIES: Entry[] = [
     "Cost per conversion: spend ÷ conversions",
     { source: ratio("spend", "conversions"), kind: "money", group: "cost" },
   ],
-  ["cost_per_result", "Cost per result", "Spend ÷ results"],
   ["cost_per_registration", "Cost per registration", "Spend ÷ registrations"],
   [
     "cost_per_purchase",
@@ -522,6 +531,9 @@ function resolveEntries(): Omit<PortalColumnDef, "notFor">[] {
     if (!source || !group || !kind) {
       throw new Error(`report-columns: "${key}" is neither in the catalog nor fully defined`);
     }
+    if (source.kind === "result") {
+      throw new Error(`report-columns: "${key}" reads Meta's Results; use the Key result instead`);
+    }
     if (source.kind === "derived" && source.deps.length !== 2) {
       throw new Error(`report-columns: derived "${key}" is not a [numerator, denominator] ratio`);
     }
@@ -571,6 +583,132 @@ const BY_KEY = new Map(PORTAL_REPORT_COLUMNS.map((c) => [c.key, c]));
 
 export const portalColumn = (key: string): PortalColumnDef | undefined => BY_KEY.get(key);
 
+// ── the Key result ────────────────────────────────────────────────────────────────────────────
+
+/**
+ * What an admin may pick as a client's Key result: one event count, with the column that costs it.
+ *
+ * It replaces Meta's "Results", which is objective-dependent — a registration on one campaign, a
+ * landing page view on the next — so a client's report could never say what it was counting. The
+ * Key result is one named metric per client (`brands.report_result_metric`), and a report shows it
+ * under that metric's own name.
+ *
+ * Checked at load like the entries: a `key` that is not an event count, or a `cost` that is not
+ * spend over it, would ship a Key result reading 0, and the first import is where that surfaces.
+ */
+export const KEY_RESULT_METRICS: readonly { key: string; cost: string }[] = [
+  { key: "deposits", cost: "cost_per_purchase" },
+  { key: "registrations", cost: "cost_per_registration" },
+  { key: "leads", cost: "cost_per_lead" },
+  { key: "landing_page_views", cost: "cost_per_landing_page_views" },
+  { key: "link_clicks", cost: "cost_per_link_click" },
+  { key: "initiate_checkout", cost: "cost_per_checkouts_initiated" },
+  { key: "event_add_to_cart", cost: "cost_per_add_to_cart" },
+  { key: "event_view_content", cost: "cost_per_view_content" },
+  { key: "event_add_payment_info", cost: "cost_per_add_payment_info" },
+  { key: "event_subscriptions", cost: "cost_per_subscriptions" },
+  { key: "event_trials_started", cost: "cost_per_trials_started" },
+  { key: "event_searches", cost: "cost_per_searches" },
+  { key: "event_contacts", cost: "cost_per_contacts" },
+  { key: "event_app_installs", cost: "cost_per_app_installs" },
+  { key: "event_messaging_conversations", cost: "cost_per_messaging_conversations" },
+  { key: "event_post_engagements", cost: "cost_per_post_engagements" },
+  { key: "event_video_views", cost: "cost_per_video_views" },
+];
+
+for (const m of KEY_RESULT_METRICS) {
+  const count = BY_KEY.get(m.key)?.source;
+  const cost = BY_KEY.get(m.cost)?.source;
+  const isCount = count?.kind === "event" && count.measure === "count";
+  const costsIt = cost?.kind === "derived" && cost.deps[0] === "spend" && cost.deps[1] === m.key;
+  if (!isCount || !costsIt) {
+    throw new Error(
+      `report-columns: Key result "${m.key}" is not an event count costed by "${m.cost}"`,
+    );
+  }
+}
+
+/** A client's Key result until an admin picks one: purchases, the FTD event. */
+export const DEFAULT_KEY_RESULT = "deposits";
+
+/** The Key result a client's stored choice stands for; a missing or retired choice is the default. */
+export const keyResultMetric = (stored: string | null | undefined): string =>
+  stored && KEY_RESULT_METRICS.some((m) => m.key === stored) ? stored : DEFAULT_KEY_RESULT;
+
+type KeyResultKey = "results" | "cost_per_result";
+
+/**
+ * The two catalog keys that stand for the Key result. Their keys are the ones Meta's Results had,
+ * so templates and schedules saved with those columns now show the Key result. They are never
+ * planned: `expandKeyResults` swaps each for the real column of every client's chosen metric.
+ */
+const KEY_RESULT_COLUMNS: Record<
+  KeyResultKey,
+  {
+    column: CatalogColumn;
+    /** The real column it becomes for one chosen metric. */
+    pick: (m: { key: string; cost: string }) => string;
+    /** The picker lists it right after this column. */
+    after: string;
+  }
+> = {
+  results: {
+    column: {
+      key: "results",
+      label: "Key result",
+      group: GROUP_LABELS.conversions,
+      kind: "int",
+      hint: "The result your account team tracks for you, like purchases, registrations or leads. It shows under that result's name",
+      notFor: [],
+    },
+    pick: (m) => m.key,
+    after: "deposits",
+  },
+  cost_per_result: {
+    column: {
+      key: "cost_per_result",
+      label: "Cost per key result",
+      group: GROUP_LABELS.cost,
+      kind: "money",
+      hint: "Spend ÷ your key result. It shows under that result's name, like Cost per registration",
+      notFor: [],
+    },
+    pick: (m) => m.cost,
+    after: "costPerConv",
+  },
+};
+
+const isKeyResultKey = (key: string): key is KeyResultKey => Object.hasOwn(KEY_RESULT_COLUMNS, key);
+
+/**
+ * `keys` with each Key result stand-in replaced by the real column of every metric in `metrics` —
+ * the Key results of the report's clients — and duplicates dropped, first place kept. A report over
+ * two clients that chose differently shows both metrics, each under its own name, rather than one
+ * column whose meaning changes from row to row.
+ */
+export function expandKeyResults(keys: readonly string[], metrics: readonly string[]): string[] {
+  const out: string[] = [];
+  const add = (key: string) => {
+    if (!out.includes(key)) out.push(key);
+  };
+  for (const key of keys) {
+    if (!isKeyResultKey(key)) {
+      add(key);
+      continue;
+    }
+    for (const metric of metrics) {
+      const m = KEY_RESULT_METRICS.find((x) => x.key === metric);
+      if (m) add(KEY_RESULT_COLUMNS[key].pick(m));
+    }
+  }
+  return out;
+}
+
+/** The Key result choices an admin is offered, with the client-facing name each shows under. */
+export const KEY_RESULT_OPTIONS: readonly { key: string; label: string }[] = KEY_RESULT_METRICS.map(
+  (m) => ({ key: m.key, label: BY_KEY.get(m.key)?.label ?? m.key }),
+);
+
 /** The most columns a request or saved configuration may list. Junk beyond it is refused, not read. */
 export const MAX_REPORT_COLUMNS = 150;
 
@@ -586,7 +724,9 @@ export const DEFAULT_PORTAL_REPORT_COLUMNS: readonly string[] = [
 /** The known keys of `keys`, each once, in the order given. Unknown keys are dropped silently. */
 export function knownColumnKeys(keys: readonly string[]): string[] {
   const out: string[] = [];
-  for (const k of keys) if (BY_KEY.has(k) && !out.includes(k)) out.push(k);
+  for (const k of keys) {
+    if ((BY_KEY.has(k) || isKeyResultKey(k)) && !out.includes(k)) out.push(k);
+  }
   return out;
 }
 
@@ -602,13 +742,10 @@ export const PORTAL_REPORT_CATALOG: {
     group,
     hint,
   })),
-  columns: PORTAL_REPORT_COLUMNS.map(({ key, label, group, kind, hint, notFor }) => ({
-    key,
-    label,
-    group,
-    kind,
-    hint,
-    notFor,
-  })),
+  columns: PORTAL_REPORT_COLUMNS.flatMap(({ key, label, group, kind, hint, notFor }) => {
+    const column = { key, label, group, kind, hint, notFor };
+    const standIn = Object.values(KEY_RESULT_COLUMNS).find((c) => c.after === key);
+    return standIn ? [column, standIn.column] : [column];
+  }),
   defaults: [...DEFAULT_PORTAL_REPORT_COLUMNS],
 };
