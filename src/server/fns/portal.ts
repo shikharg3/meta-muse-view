@@ -112,17 +112,26 @@ export interface PortalBootstrap {
   freshness: PortalFreshness;
 }
 
-export interface PortalSeriesPoint {
+/**
+ * The three events every portal page names, counted from their families. A client chooses which
+ * of them a dashboard shows; each also prices its own cost (cost per lead, per registration, per
+ * purchase), so none of them can stand in for another.
+ */
+export interface PortalEvents {
+  registrations: number;
+  /** The Purchase event count. The field keeps its first name; every screen says Purchases. */
+  deposits: number;
+  /** Meta lead events (forms, the Lead pixel event) — cost per lead's denominator. */
+  leads: number;
+}
+
+export interface PortalSeriesPoint extends PortalEvents {
   date: string;
   spend: number;
   impressions: number;
   reach: number;
   clicks: number;
   revenue: number;
-  registrations: number;
-  deposits: number;
-  /** Meta lead events that day — CPL's denominator on the portal's trend chart. */
-  leads: number;
 }
 
 /**
@@ -138,15 +147,13 @@ export interface PortalOverview {
   series: PortalSeriesPoint[];
 }
 
-export interface PortalCampaignRow extends Kpis {
+export interface PortalCampaignRow extends Kpis, PortalEvents {
   id: string;
   /** `scope.aliasOf` — the operator-written client-facing name. */
   name: string;
   /** Its brand's `PortalBrandCard.id` (`portalBrandOf`). */
   brandId: string;
   status: PortalCampaignStatus;
-  registrations: number;
-  deposits: number;
 }
 
 export interface PortalAdSetRow {
@@ -158,7 +165,7 @@ export interface PortalAdSetRow {
   spend: number;
 }
 
-export interface PortalCampaignDetail {
+export interface PortalCampaignDetail extends PortalEvents {
   id: string;
   name: string;
   /** Its brand's `PortalBrandCard.id` (`portalBrandOf`). */
@@ -166,8 +173,6 @@ export interface PortalCampaignDetail {
   status: PortalCampaignStatus;
   kpis: Kpis;
   deltas: PortalDeltas;
-  registrations: number;
-  deposits: number;
   series: PortalSeriesPoint[];
   adSets: PortalAdSetRow[];
 }
@@ -330,10 +335,15 @@ export function actionCounts<K>(
 
 const EMPTY_SUMS = new Map<string, number>();
 
-export const registrations = (sums: Map<string, number> | undefined): number =>
-  familyCount(sums ?? EMPTY_SUMS, REGISTRATION_FAMILY);
-export const deposits = (sums: Map<string, number> | undefined): number =>
-  familyCount(sums ?? EMPTY_SUMS, DEPOSIT_FAMILY);
+/** A campaign's, a day's or a window's event counts from its summed action types. */
+export function portalEvents(sums: Map<string, number> | undefined): PortalEvents {
+  const s = sums ?? EMPTY_SUMS;
+  return {
+    registrations: familyCount(s, REGISTRATION_FAMILY),
+    deposits: familyCount(s, DEPOSIT_FAMILY),
+    leads: familyCount(s, LEAD_FAMILY),
+  };
+}
 
 /**
  * Window totals for already-marked-up rows.
@@ -389,9 +399,7 @@ function seriesOf(marked: MarkedDayRow[], events: Map<string, Map<string, number
         reach: 0,
         clicks: 0,
         revenue: 0,
-        registrations: registrations(events.get(r.date)),
-        deposits: deposits(events.get(r.date)),
-        leads: familyCount(events.get(r.date) ?? EMPTY_SUMS, LEAD_FAMILY),
+        ...portalEvents(events.get(r.date)),
       };
       byDate.set(r.date, point);
     }
@@ -600,15 +608,16 @@ export async function buildOverview(scope: PortalScope, w: DateWindow): Promise<
  * sums stay equal to the overview's. A campaign that somehow recorded a registration without an
  * impression stays on the list rather than quietly vanishing from a figure that still counts it.
  */
-export const delivered = (t: Totals, regs: number, deps: number): boolean =>
+export const delivered = (t: Totals, e: PortalEvents): boolean =>
   t.spend !== 0 ||
   t.impressions !== 0 ||
   t.clicks !== 0 ||
   t.reach !== 0 ||
   t.conversions !== 0 ||
   t.revenue !== 0 ||
-  regs !== 0 ||
-  deps !== 0;
+  e.registrations !== 0 ||
+  e.deposits !== 0 ||
+  e.leads !== 0;
 
 /**
  * One row per campaign that delivered in the window.
@@ -651,19 +660,16 @@ export async function buildCampaigns(
     // Both are set for every id the scope returns; skipping rather than substituting a fallback
     // keeps an internal name from ever standing in for a missing alias.
     if (alias === undefined || brandId === undefined) continue;
-    const sums = events.get(id);
     const t = totals(byCampaign.get(id) ?? []);
-    const regs = registrations(sums);
-    const deps = deposits(sums);
-    if (!delivered(t, regs, deps)) continue;
+    const counts = portalEvents(events.get(id));
+    if (!delivered(t, counts)) continue;
     rows.push({
       id,
       name: alias,
       brandId,
       status: facts.get(id)?.status ?? "paused",
       ...deriveKpis(t),
-      registrations: regs,
-      deposits: deps,
+      ...counts,
     });
   }
   return rows.sort((a, b) => b.spend - a.spend);
@@ -779,8 +785,7 @@ export async function buildCampaign(
     status,
     kpis,
     deltas: deltasOf(kpis, deriveKpis(totals(marked.filter((r) => r.date < w.since)))),
-    registrations: registrations(windowSums),
-    deposits: deposits(windowSums),
+    ...portalEvents(windowSums),
     series: seriesOf(
       current,
       actionCounts(currentDays, (d) => d.date),

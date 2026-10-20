@@ -392,7 +392,11 @@ change with the breakdown. Hours and age bands list in their own order. On top o
 - **No conversions, no "results".** Meta's conversions and results mean a different event per
   client and per campaign, so reports name the event they count — purchases, registrations, leads
   — and the dashboard, the assistant and the picker never offer either. Retired column keys drop
-  out of saved configurations (`knownColumnKeys`).
+  out of saved configurations (`knownColumnKeys`). The dashboard offers each event with its own
+  cost — leads and cost per lead, registrations and cost per registration, purchases and cost per
+  purchase — on the Overview cards and chart, the Campaigns table and the campaign page; campaign
+  rows, the campaign detail and every series point carry `leads` beside `registrations` and
+  `deposits` (`PortalEvents`).
 - **Templates** are personal: _Save as template_ keeps the builder's whole configuration (brands,
   campaigns, range, columns, breakdown, granularity, layout) under a name unique per login, and the
   star in _Templates_ marks the one the page opens with (at most one). Stored as configurations
