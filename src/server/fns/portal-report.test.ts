@@ -34,14 +34,15 @@ const ROWS = [
   day("betting", D2, { spend: 5, clicks: 1, reach: 30 }),
 ];
 
-const report = (sections: boolean) =>
+const report = (sections: boolean, rows: SourceRow[] = ROWS) =>
   assembleReport({
     plan: planReport("campaign", ["spend", "clicks", "cpc", "reach"]),
-    rows: ROWS,
-    marked: ROWS,
+    rows,
+    marked: rows,
     labelOf: new Map([
       ["casino", "Casino"],
       ["betting", "Betting"],
+      ["paused", "Paused"],
     ]),
     seeds: [],
     periodOf: (date) => date,
@@ -69,6 +70,13 @@ describe("sectioned reports", () => {
     const out = report(false);
     expect(out.rows).toHaveLength(3);
     expect(out.sections).toBeUndefined();
+  });
+
+  test("a section with nothing but zeros is left out, rows and all", () => {
+    // Meta keeps writing rows for a paused campaign; a block of zeros tells the reader nothing.
+    const { rows, sections } = report(true, [...ROWS, day("paused", D2, {})]);
+    expect(sections?.map((s) => s.label)).toEqual(["Casino", "Betting"]);
+    expect(rows.some((r) => r.label === "Paused")).toBe(false);
   });
 });
 

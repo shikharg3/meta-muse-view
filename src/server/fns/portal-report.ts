@@ -813,6 +813,10 @@ export function assembleReport(
     totals = metricsOf(plan, totalShown, leaves);
   }
 
+  // A section whose every figure is 0 or — tells the reader nothing but a column of zeros for each
+  // day (Meta keeps writing rows for a paused campaign), so it is left out, rows and all. One with
+  // anything at all — a late-attributed registration on a day without spend — stays.
+  const silent = new Set<string>();
   const sections = sectionAccs
     ? [...sectionAccs]
         .map(([group, acc]) => {
@@ -824,12 +828,19 @@ export function assembleReport(
             spend: leaves.get("s:spend") ?? 0,
           };
         })
+        .filter((s) => {
+          const says = Object.values(s.totals).some((v) => v !== null && v !== 0);
+          if (!says) silent.add(s.label);
+          return says;
+        })
         .sort((a, b) => b.spend - a.spend || a.label.localeCompare(b.label))
         .map(({ label, totals: figures }) => ({ label, totals: figures }))
     : undefined;
 
   return {
-    rows: kept.map(({ label, period, metrics }) => ({ label, period, metrics })),
+    rows: kept
+      .filter((r) => !silent.has(r.label))
+      .map(({ label, period, metrics }) => ({ label, period, metrics })),
     totals,
     ...(sections ? { sections } : {}),
     notes: [
