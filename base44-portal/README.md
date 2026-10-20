@@ -369,8 +369,8 @@ JSON `viewPortalAs` op cannot carry a stream, hence the second function.
 The Reports page (`/reports`) builds a report with `portalReport` — every figure from
 `buildRows` (`src/server/fns/portal-report.ts`), each source row's spend at its campaign's
 commission for that day, before anything is summed, like every other portal number. Rows split by
-brand, campaign, audience (ad set), ad, age, gender, age & gender, country, region, platform,
-placement, device or hour of day; columns are any of the metrics in
+brand, campaign, campaign group, audience (ad set), ad, age, gender, age & gender, country, region,
+platform, placement, device or hour of day; columns are any of the metrics in
 `src/portal/report-columns.ts`, which `portalReportCatalog` serves to the builder with labels,
 groups and hints. A column a breakdown's rows cannot supply (the column's `notFor` lists those
 breakdowns, e.g. reach by hour) comes back `null` and the report's `notes` say so; a ratio over
@@ -378,17 +378,34 @@ zero (cost per registration with no registrations) is `null` too, without a note
 reach and other de-duplicated counts are always each campaign's largest day, summed, so they do not
 change with the breakdown. Hours and age bands list in their own order. On top of the builder:
 
+- **Campaign groups**: campaigns of one Brand whose client-facing names match (trimmed, case-blind)
+  are one row. An admin files differently named campaigns together with a report group
+  (`portal_campaigns.report_group`, the campaign's _Edit_ popover in the console).
+- **Sections** (layout, daily or weekly reports): one block per row label with every period — zero
+  rows on quiet days — and the block's own Total from the server (`portalReport` `sections: true`),
+  then the overall total; on screen, in the PDF and in the CSV. A block of nothing but zeros is
+  left out.
+- **CSV style**: _Plain numbers_ (bare numbers, "(USD)" headers — what the export always was) or
+  _Formatted_ ($1,234.56, 1,234, "Oct 12, 2026").
+- **Key result** replaces Meta's objective-dependent Results: an admin picks one metric per client
+  (`brands.report_result_metric`, default purchases; the picker shows each candidate's last-30-day
+  volume). The `results` / `cost_per_result` columns expand to that metric's own columns, so saved
+  configurations keep working and a report over two clients shows both metrics by name.
 - **Templates** are personal: _Save as template_ keeps the builder's whole configuration (brands,
-  campaigns, range, columns, breakdown, granularity) under a name unique per login, and the star
-  in _Templates_ marks the one the page opens with (at most one). Stored as configurations only in
+  campaigns, range, columns, breakdown, granularity, layout, CSV style) under a name unique per
+  login, and the star in _Templates_ marks the one the page opens with (at most one). Stored as
+  configurations only in
   `portal_report_templates`; brand and campaign ids are filters re-applied over the caller's scope
   on load, so a template never reaches anything its owner has since lost.
 - **Schedules** (_Schedule email_) email the report daily, weekly (a weekday) or monthly (day
   1-28) at an hour on the creator's browser time zone. Each email covers a period resolved on the
   day it is sent — yesterday, the last 7/14/30 days, last week (Mon–Sun) or last month — always
-  complete days. The email is the figures in a table (up to 25 rows, plus the total) and an
-  _Open report_ button: `/reports?r=<base64url config>` opens that exact report, same filters and
-  dates, where the CSV/PDF live. Signed out, the login now returns to the link (`returnTo`).
+  complete days. The email is the figures in a table (up to 25 rows, or whole sections, plus the
+  total), an _Open report_ button — `/reports?r=<base64url config>` opens that exact report, same
+  filters and dates — and _Download CSV_, the same link plus `&download=csv`, which opens it and
+  downloads its CSV in the schedule's layout and style. Base44's mail cannot attach files, and a
+  stored file would hand client figures to anyone holding its URL. Signed out, the login returns to
+  the link (`returnTo`).
 - **Recipients** are portal logins whose OWN grants cover every campaign in the report
   (`portalReportRecipients`). Checked on save and again before every send, so someone who loses
   access drops out of the next email, and the schedule says so.
