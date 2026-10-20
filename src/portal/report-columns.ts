@@ -26,8 +26,8 @@ import {
  *
  * - `social_spend`, `marketing_messages_spend` — spend-like money beside the client's own spend
  *   would let a client compare the two figures.
- * - `purchases` — the Purchases family IS the portal's `deposits`. Its value and cost columns stay,
- *   labelled "Deposit value" and "Cost per deposit".
+ * - `purchases` — the Purchases family IS the portal's `deposits` (labelled "Purchases"). Its value
+ *   and cost columns stay, labelled "Purchase value" and "Cost per purchase".
  * - `conversion_value` — the same omni_purchase value as the portal's `revenue` (the synced
  *   `conversion_values` column is exactly that figure); the catalog's `roas` likewise IS the
  *   portal's `roas`, so the portal key carries it.
@@ -353,15 +353,15 @@ const ENTRIES: Entry[] = [
   ["registrations", "Registrations", "New accounts created from your ads"],
   [
     "deposits",
-    "Deposits",
-    "First deposits made by players from your ads",
+    "Purchases",
+    "Purchases made by players from your ads",
     {
       source: { kind: "event", family: "Purchases", measure: "count" },
       kind: "int",
       group: "conversions",
     },
   ],
-  ["results", "Results", "The action each campaign is set up to get, like deposits or leads"],
+  ["results", "Results", "The action each campaign is set up to get, like purchases or leads"],
   ["leads", "Leads", "Leads from forms and your website"],
   ["landing_page_views", "Landing page views", "Times your landing page loaded after an ad click"],
   ["initiate_checkout", "Checkouts started", "Checkouts started after someone saw your ads"],
@@ -376,8 +376,8 @@ const ENTRIES: Entry[] = [
   ["shops_assisted_purchases", "Shop purchases", "Purchases made through your shop"],
   [
     "marketing_messages_website_purchase",
-    "Deposits from messages",
-    "Deposits made after a marketing message",
+    "Purchases from messages",
+    "Purchases made after a marketing message",
   ],
   [
     "marketing_messages_website_add_to_cart",
@@ -407,11 +407,11 @@ const ENTRIES: Entry[] = [
     "Return on ad spend: revenue ÷ spend",
     { source: ratio("revenue", "spend"), kind: "multiple" },
   ],
-  ["value_purchases", "Deposit value", "Total value of the deposits from your ads"],
+  ["value_purchases", "Purchase value", "Total value of the purchases from your ads"],
   [
     "avg_order_value",
-    "Avg. deposit value",
-    "Average value of a deposit: revenue ÷ deposits",
+    "Avg. purchase value",
+    "Average value of a purchase: revenue ÷ purchases",
     { source: ratio("revenue", "deposits") },
   ],
   ["value_registrations", "Registration value", "Value reported for registrations"],
@@ -431,8 +431,8 @@ const ENTRIES: Entry[] = [
   ["value_app_installs", "App install value", "Value reported for app installs"],
   [
     "marketing_messages_website_purchase_values",
-    "Deposit value from messages",
-    "Value of the deposits made after a marketing message",
+    "Purchase value from messages",
+    "Value of the purchases made after a marketing message",
   ],
 
   // ---- cost per
@@ -446,8 +446,8 @@ const ENTRIES: Entry[] = [
   ["cost_per_registration", "Cost per registration", "Spend ÷ registrations"],
   [
     "cost_per_purchase",
-    "Cost per deposit",
-    "Spend ÷ deposits",
+    "Cost per purchase",
+    "Spend ÷ purchases",
     { source: ratio("spend", "deposits") },
   ],
   ["cost_per_lead", "Cost per lead", "Spend ÷ leads"],

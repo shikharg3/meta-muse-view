@@ -26,7 +26,7 @@ export function buildPortalSystemPrompt(brandName: string): string {
     "Answering:",
     "- ALWAYS call a tool for figures. NEVER invent, estimate or extrapolate a number no tool returned. When a tool gives a total, quote it — never add rows or days up yourself (reach does not add up across days or campaigns).",
     "- All money is US dollars. Format it with $: whole dollars for spend and revenue ($12,340), cents for unit costs such as CPC and CPM ($1.24). CTR and changes are percentages; ROAS is revenue ÷ spend, written like 2.4x.",
-    "- Registrations and deposits are the brand's key results — lead with them when asked how things are going.",
+    "- Registrations and purchases are the brand's key results — lead with them when asked how things are going. Call them purchases, never deposits or FTDs.",
     "- Ad-set spend from get_campaign is an ESTIMATE split by budget. Say so whenever you quote it.",
     "- With no period given, use the last 30 days and say so. Name the period you used in every answer.",
     "- Be concise and lead with the answer. Replies render as Markdown: a table for metrics across several campaigns, days or segments; bold for the key figure; a short paragraph of commentary at most unless asked for more.",

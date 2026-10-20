@@ -138,7 +138,8 @@ const round = (n: number, decimals: number): number => {
 /**
  * One set of figures as the model reads them: money to the cent, rates to two places. The portal
  * sends unrounded floats to the browser, which formats them; the model would otherwise quote
- * "$1234.5600000001".
+ * "$1234.5600000001". The portal's `deposits` field (the Purchase event count) is handed over as
+ * `purchases`, the name the customer sees everywhere else.
  */
 function metricsOf(k: Kpis & { registrations: number; deposits: number }) {
   return {
@@ -153,7 +154,7 @@ function metricsOf(k: Kpis & { registrations: number; deposits: number }) {
     revenue: round(k.revenue, 2),
     roas: round(k.roas, 2),
     registrations: k.registrations,
-    deposits: k.deposits,
+    purchases: k.deposits,
   };
 }
 
@@ -181,7 +182,7 @@ type TrendMetric =
   | "revenue"
   | "roas"
   | "registrations"
-  | "deposits";
+  | "purchases";
 
 interface TrendDef {
   label: string;
@@ -215,7 +216,7 @@ const TREND: Record<TrendMetric, TrendDef> = {
     decimals: 0,
     value: (p) => p.registrations,
   },
-  deposits: { label: "Deposits", unit: "count", decimals: 0, value: (p) => p.deposits },
+  purchases: { label: "Purchases", unit: "count", decimals: 0, value: (p) => p.deposits },
 };
 
 const TREND_METRICS = Object.keys(TREND) as TrendMetric[];
@@ -281,7 +282,7 @@ export function portalToolbox({ scope, brand }: BrandBinding): AgentToolbox {
       definition: {
         name: "get_overview",
         description:
-          "The brand's headline results over a window — spend, impressions, reach, clicks, CTR, CPC, CPM, conversions, revenue, ROAS, registrations and deposits — plus the % change of each against the previous period of equal length. Start here for 'how are we doing' questions.",
+          "The brand's headline results over a window — spend, impressions, reach, clicks, CTR, CPC, CPM, conversions, revenue, ROAS, registrations and purchases — plus the % change of each against the previous period of equal length. Start here for 'how are we doing' questions.",
         input_schema: { type: "object", properties: { ...WINDOW_PROPS } },
       },
       async run(input) {
@@ -508,7 +509,7 @@ export function portalToolbox({ scope, brand }: BrandBinding): AgentToolbox {
       definition: {
         name: "get_report",
         description:
-          "A table for the window: one row for the whole brand, or one per campaign, audience (adset), ad, age, gender, age_gender, country, region, platform, placement, device or hour of day (breakdown); for the whole range, per day or per week (granularity); with a correct period total. Use for day-by-day or week-by-week tables, campaign-by-period comparisons, and splits by audience, location, placement or device. A null figure is either not recorded for that breakdown (`notes` says which) or a ratio over zero, such as cost per deposit with no deposits — say it has no value, never that it is 0.",
+          "A table for the window: one row for the whole brand, or one per campaign, audience (adset), ad, age, gender, age_gender, country, region, platform, placement, device or hour of day (breakdown); for the whole range, per day or per week (granularity); with a correct period total. Use for day-by-day or week-by-week tables, campaign-by-period comparisons, and splits by audience, location, placement or device. A null figure is either not recorded for that breakdown (`notes` says which) or a ratio over zero, such as cost per purchase with no purchases — say it has no value, never that it is 0.",
         input_schema: {
           type: "object",
           properties: {
