@@ -314,7 +314,7 @@ const METRICS = {
   activeUsers: ["count(distinct actor)", PORTAL],
   pageViews: ["count(*)", `${PORTAL} and name = 'page_view'`],
   reports: ["count(*)", "counted and name = 'report_generate'"],
-  exports: ["count(*)", "counted and name in ('export_csv', 'export_pdf')"],
+  exports: ["count(*)", "counted and name in ('export_csv', 'export_xlsx', 'export_pdf')"],
   emailsSent: [
     "count(*)",
     "counted and name = 'report_email' and props->>'status' in ('sent', 'partial')",
@@ -693,7 +693,7 @@ function peopleQueries(w: Window, s: Scope) {
         count(*) filter (where name = 'page_view')::int as "pageViews",
         coalesce(sum(duration_ms) filter (where name = 'page_leave'), 0)::float8 as engaged_ms,
         count(*) filter (where name = 'report_generate')::int as reports,
-        count(*) filter (where name in ('export_csv', 'export_pdf'))::int as exports,
+        count(*) filter (where name in ('export_csv', 'export_xlsx', 'export_pdf'))::int as exports,
         count(*) filter (where name in ('js_error', 'client_api_error'))::int as errors
       from (${eventsSql(s, w.start, w.end)}) ev
       where actor_kind in ('client', 'staff') and actor_email is not null
@@ -717,7 +717,7 @@ function peopleQueries(w: Window, s: Scope) {
           count(*) filter (where name = 'page_view') as page_views,
           coalesce(sum(duration_ms) filter (where name = 'page_leave'), 0) as engaged_ms,
           count(*) filter (where name = 'report_generate') as reports,
-          count(*) filter (where name in ('export_csv', 'export_pdf')) as exports,
+          count(*) filter (where name in ('export_csv', 'export_xlsx', 'export_pdf')) as exports,
           max(occurred_at) as last_active,
           mode() within group (order by path) filter (where name = 'page_view' and path is not null) as top_page
         from ce group by client_id
@@ -1042,6 +1042,7 @@ export interface AnalyticsUsage {
     emailsSent: number;
     emailsFailed: number;
     exportsCsv: number;
+    exportsXlsx: number;
     exportsPdf: number;
   };
   hints: { text: string; opens: number; users: number }[];
@@ -1148,6 +1149,7 @@ function usageQueries(w: Window, s: Scope) {
         count(*) filter (where name = 'report_email' and props->>'status' in ('sent', 'partial'))::int as "emailsSent",
         count(*) filter (where name = 'report_email' and props->>'status' = 'failed')::int as "emailsFailed",
         count(*) filter (where name = 'export_csv')::int as "exportsCsv",
+        count(*) filter (where name = 'export_xlsx')::int as "exportsXlsx",
         count(*) filter (where name = 'export_pdf')::int as "exportsPdf",
         (select count(*) from portal_report_templates rt join portal_users pu on pu.id = rt.portal_user_id
           where rt.created_at >= ${at(w.start)} and rt.created_at < ${at(w.end)}
@@ -1155,7 +1157,7 @@ function usageQueries(w: Window, s: Scope) {
         (select count(*) from portal_report_schedules rs join portal_users pu on pu.id = rs.portal_user_id
           where rs.active ${loginScopeSql(s, "pu")})::int as "schedulesActive"
       from (${ev}) ev
-      where counted and name in ('report_generate', 'report_email', 'export_csv', 'export_pdf')`,
+      where counted and name in ('report_generate', 'report_email', 'export_csv', 'export_xlsx', 'export_pdf')`,
     hints: sql`
       select props->>'text' as text, count(*)::int as opens, count(distinct actor)::int as users
       from (${ev}) ev
@@ -1277,6 +1279,7 @@ function shapeUsage(
       emailsSent: num(r.reports?.emailsSent),
       emailsFailed: num(r.reports?.emailsFailed),
       exportsCsv: num(r.reports?.exportsCsv),
+      exportsXlsx: num(r.reports?.exportsXlsx),
       exportsPdf: num(r.reports?.exportsPdf),
     },
     hints: r.hints.map((h) => ({ text: String(h.text), opens: num(h.opens), users: num(h.users) })),
