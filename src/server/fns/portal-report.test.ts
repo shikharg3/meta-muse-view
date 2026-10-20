@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { expandKeyResults, keyResultMetric, knownColumnKeys } from "@/portal/report-columns";
+import { knownColumnKeys, PORTAL_REPORT_CATALOG } from "@/portal/report-columns";
 import type { PortalScope, ScopedBrand } from "@/portal/scope";
 import { assembleReport, campaignGrouping, planReport, type SourceRow } from "./portal-report";
 
@@ -87,7 +87,6 @@ const brand = (id: string, name: string): ScopedBrand => ({
   pageName: null,
   pageAvatarUrl: null,
   commission: [],
-  reportResultMetric: null,
   accountIds: [],
 });
 
@@ -133,20 +132,18 @@ describe("campaign groups", () => {
   });
 });
 
-describe("the Key result", () => {
-  test("stands in for each chosen metric under its own name, never twice", () => {
-    expect(
-      expandKeyResults(["spend", "results", "registrations", "cost_per_result"], ["registrations"]),
-    ).toEqual(["spend", "registrations", "cost_per_registration"]);
-    // Two clients that chose differently: both metrics, rather than one column meaning two things.
-    expect(expandKeyResults(["results"], ["deposits", "leads"])).toEqual(["deposits", "leads"]);
+describe("retired columns", () => {
+  const retired = ["conversions", "convRate", "costPerConv", "results", "cost_per_result"];
+
+  test("conversions and key results are never offered, by key or by name", () => {
+    const offered = PORTAL_REPORT_CATALOG.columns;
+    expect(offered.filter((c) => retired.includes(c.key))).toEqual([]);
+    expect(offered.filter((c) => /conversion|key result/i.test(`${c.label} ${c.group}`))).toEqual(
+      [],
+    );
   });
 
-  test("saved configurations naming it stay valid, and a retired choice reads as the default", () => {
-    expect(knownColumnKeys(["results", "cost_per_result", "nope"])).toEqual([
-      "results",
-      "cost_per_result",
-    ]);
-    expect(keyResultMetric("retired_metric")).toBe("deposits");
+  test("a saved configuration naming them still loads, without them", () => {
+    expect(knownColumnKeys(["spend", ...retired, "deposits"])).toEqual(["spend", "deposits"]);
   });
 });

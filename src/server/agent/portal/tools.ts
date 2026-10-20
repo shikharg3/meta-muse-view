@@ -150,7 +150,6 @@ function metricsOf(k: Kpis & { registrations: number; deposits: number }) {
     ctrPct: round(k.ctr, 2),
     cpc: round(k.cpc, 2),
     cpm: round(k.cpm, 2),
-    conversions: round(k.conversions, 2),
     revenue: round(k.revenue, 2),
     roas: round(k.roas, 2),
     registrations: k.registrations,
@@ -178,7 +177,6 @@ type TrendMetric =
   | "ctr"
   | "cpc"
   | "cpm"
-  | "conversions"
   | "revenue"
   | "roas"
   | "registrations"
@@ -207,7 +205,6 @@ const TREND: Record<TrendMetric, TrendDef> = {
     decimals: 2,
     value: (p) => ratio(p.spend, p.impressions) * 1000,
   },
-  conversions: { label: "Conversions", unit: "count", decimals: 2, value: (p) => p.conversions },
   revenue: { label: "Revenue", unit: "USD", decimals: 2, value: (p) => p.revenue },
   roas: { label: "ROAS", unit: "x", decimals: 2, value: (p) => ratio(p.revenue, p.spend) },
   registrations: {
@@ -237,7 +234,6 @@ const REPORT_TOOL_COLUMNS = [
   "ctr",
   "cpc",
   "cpm",
-  "conversions",
   "revenue",
   "roas",
   "registrations",
@@ -282,7 +278,7 @@ export function portalToolbox({ scope, brand }: BrandBinding): AgentToolbox {
       definition: {
         name: "get_overview",
         description:
-          "The brand's headline results over a window — spend, impressions, reach, clicks, CTR, CPC, CPM, conversions, revenue, ROAS, registrations and purchases — plus the % change of each against the previous period of equal length. Start here for 'how are we doing' questions.",
+          "The brand's headline results over a window — spend, impressions, reach, clicks, CTR, CPC, CPM, revenue, ROAS, registrations and purchases — plus the % change of the delivery and cost figures against the previous period of equal length. Start here for 'how are we doing' questions.",
         input_schema: { type: "object", properties: { ...WINDOW_PROPS } },
       },
       async run(input) {
@@ -423,7 +419,7 @@ export function portalToolbox({ scope, brand }: BrandBinding): AgentToolbox {
       definition: {
         name: "get_breakdown",
         description:
-          "The brand's spend, clicks and conversions split by one dimension — age, gender, age_gender, country, region, market, platform (Facebook/Instagram/…), placement, device or hour of day — largest spend first.",
+          "The brand's spend and clicks split by one dimension — age, gender, age_gender, country, region, market, platform (Facebook/Instagram/…), placement, device or hour of day — largest spend first.",
         input_schema: {
           type: "object",
           properties: { dimension: { type: "string", enum: PORTAL_DIMENSIONS }, ...WINDOW_PROPS },
@@ -447,7 +443,6 @@ export function portalToolbox({ scope, brand }: BrandBinding): AgentToolbox {
             spend: round(s.spend, 2),
             spendSharePct: round(s.share * 100, 1),
             clicks: s.clicks,
-            conversions: round(s.conversions, 2),
           })),
           ...(note ? { note } : {}),
         };
@@ -497,8 +492,6 @@ export function portalToolbox({ scope, brand }: BrandBinding): AgentToolbox {
             impressions: c.impressions,
             clicks: c.clicks,
             ctrPct: round(c.ctr, 2),
-            conversions: round(c.conversions, 2),
-            costPerConversion: round(c.costPerConversion, 2),
           })),
           ...(note ? { note } : {}),
         };

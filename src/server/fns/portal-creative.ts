@@ -73,8 +73,6 @@ export interface PortalCreative {
   impressions: number;
   clicks: number;
   ctr: number;
-  conversions: number;
-  costPerConversion: number;
 }
 
 export interface PortalCreativesInput extends RangeSpec {
@@ -287,8 +285,6 @@ export function shapePortalCreatives(
       impressions: k.impressions,
       clicks: k.clicks,
       ctr: k.ctr,
-      conversions: k.conversions,
-      costPerConversion: k.conversions > 0 ? k.spend / k.conversions : 0,
     } satisfies PortalCreative;
   });
 

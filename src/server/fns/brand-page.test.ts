@@ -90,7 +90,6 @@ describe("creativePageResolver", () => {
     pageName: "Acme Casino",
     pageAvatarUrl: "https://media.example/acme.png",
     commission: [],
-    reportResultMetric: null,
     accountIds: [],
   };
   const group = (key: string, pageName: string | null, pageAvatarUrl: string | null) => ({

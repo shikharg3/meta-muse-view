@@ -118,7 +118,6 @@ export interface PortalSeriesPoint {
   impressions: number;
   reach: number;
   clicks: number;
-  conversions: number;
   revenue: number;
   registrations: number;
   deposits: number;
@@ -126,9 +125,16 @@ export interface PortalSeriesPoint {
   leads: number;
 }
 
+/**
+ * The period-on-period changes a client is shown: the headline KPIs' own, without conversions —
+ * not a standard metric, since Meta's "conversion" is a different event per client. The portal
+ * names purchases, registrations and leads instead.
+ */
+export type PortalDeltas = Omit<KpiDeltas, "conversions">;
+
 export interface PortalOverview {
   kpis: Kpis;
-  deltas: KpiDeltas;
+  deltas: PortalDeltas;
   series: PortalSeriesPoint[];
 }
 
@@ -159,7 +165,7 @@ export interface PortalCampaignDetail {
   brandId: string;
   status: PortalCampaignStatus;
   kpis: Kpis;
-  deltas: KpiDeltas;
+  deltas: PortalDeltas;
   registrations: number;
   deposits: number;
   series: PortalSeriesPoint[];
@@ -207,7 +213,6 @@ export interface PortalSegment {
   /** This segment's fraction of the returned segments' spend (0..1). */
   share: number;
   clicks: number;
-  conversions: number;
 }
 
 // ── scope + rows ───────────────────────────────────────────────────────────────────────────────
@@ -358,13 +363,12 @@ export function totals(rows: MarkedDayRow[]): Totals {
   return { spend: totalSpend(rows), impressions, clicks, conversions, revenue, reach };
 }
 
-function deltasOf(cur: Kpis, prev: Kpis): KpiDeltas {
+function deltasOf(cur: Kpis, prev: Kpis): PortalDeltas {
   return {
     spend: pctDelta(cur.spend, prev.spend),
     revenue: pctDelta(cur.revenue, prev.revenue),
     roas: pctDelta(cur.roas, prev.roas),
     ctr: pctDelta(cur.ctr, prev.ctr),
-    conversions: pctDelta(cur.conversions, prev.conversions),
     impressions: pctDelta(cur.impressions, prev.impressions),
     cpc: pctDelta(cur.cpc, prev.cpc),
     cpm: pctDelta(cur.cpm, prev.cpm),
@@ -384,7 +388,6 @@ function seriesOf(marked: MarkedDayRow[], events: Map<string, Map<string, number
         impressions: 0,
         reach: 0,
         clicks: 0,
-        conversions: 0,
         revenue: 0,
         registrations: registrations(events.get(r.date)),
         deposits: deposits(events.get(r.date)),
@@ -398,7 +401,6 @@ function seriesOf(marked: MarkedDayRow[], events: Map<string, Map<string, number
     // treats it; it is the cross-day sum that would be meaningless.
     point.reach += r.reach;
     point.clicks += r.clicks;
-    point.conversions += r.conversions;
     point.revenue += r.conversionValues;
   }
   return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
@@ -868,7 +870,6 @@ export async function buildBreakdowns(
       label,
       spend,
       clicks: group.reduce((sum, r) => sum + r.clicks, 0),
-      conversions: group.reduce((sum, r) => sum + r.conversions, 0),
     });
   }
 

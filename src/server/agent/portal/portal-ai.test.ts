@@ -27,7 +27,6 @@ const client = (id: string, name: string): ScopedBrand => ({
   pageName: null,
   pageAvatarUrl: null,
   commission: [],
-  reportResultMetric: null,
   accountIds: [],
 });
 

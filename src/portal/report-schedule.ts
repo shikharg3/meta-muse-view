@@ -40,8 +40,6 @@ export const reportConfig = z.object({
    * Total (`PortalReport.sections`). Defaulted, so configurations saved before it still parse.
    */
   layout: z.enum(["table", "sections"]).default("table"),
-  /** The CSV export: bare numbers a spreadsheet can sum, or the figures as the page shows them. */
-  csvFormat: z.enum(["plain", "formatted"]).default("plain"),
 });
 export type ReportConfig = z.infer<typeof reportConfig>;
 

@@ -70,11 +70,11 @@ export interface ReportEmailInput {
   /** The same report, opened in the portal. */
   link: string;
   /**
-   * `link` again, downloading the CSV as soon as the report opens. Base44's mail cannot carry an
-   * attachment, and a file stored for every send would hand client figures to anyone holding the
-   * URL; behind the portal's sign-in the CSV is the recipient's own.
+   * `link` again, downloading the report as a formatted Excel spreadsheet as soon as it opens.
+   * Base44's mail cannot carry an attachment, and a file stored for every send would hand client
+   * figures to anyone holding the URL; behind the portal's sign-in the file is the recipient's own.
    */
-  csvLink: string;
+  downloadLink: string;
   /** The Reports page, where the owner manages the schedule. */
   manageLink: string;
 }
@@ -197,8 +197,8 @@ export function renderReportEmail(input: ReportEmailInput): { subject: string; h
     table,
     more,
     notes,
-    `<p style="margin:20px 0"><a href="${esc(input.link)}" style="display:inline-block;padding:12px 22px;border-radius:8px;background:#2b1a6b;color:#ffffff;font:600 15px Arial,sans-serif;text-decoration:none">Open report</a>&nbsp;&nbsp;<a href="${esc(input.csvLink)}" style="display:inline-block;padding:11px 20px;border-radius:8px;border:1px solid #2b1a6b;background:#ffffff;color:#2b1a6b;font:600 15px Arial,sans-serif;text-decoration:none">Download CSV</a></p>`,
-    `<p style="margin:0 0 6px;font:12px/1.5 Arial,sans-serif;color:#8a8a9c">All money figures are in US dollars. Download CSV opens the report in the portal and saves it as a spreadsheet; the PDF is on the report page.</p>`,
+    `<p style="margin:20px 0"><a href="${esc(input.link)}" style="display:inline-block;padding:12px 22px;border-radius:8px;background:#2b1a6b;color:#ffffff;font:600 15px Arial,sans-serif;text-decoration:none">Open report</a>&nbsp;&nbsp;<a href="${esc(input.downloadLink)}" style="display:inline-block;padding:11px 20px;border-radius:8px;border:1px solid #2b1a6b;background:#ffffff;color:#2b1a6b;font:600 15px Arial,sans-serif;text-decoration:none">Download Excel</a></p>`,
+    `<p style="margin:0 0 6px;font:12px/1.5 Arial,sans-serif;color:#8a8a9c">All money figures are in US dollars. Download Excel opens the report in the portal and saves it as a formatted spreadsheet; the CSV and PDF are on the report page.</p>`,
     `<p style="margin:0;font:12px/1.5 Arial,sans-serif;color:#8a8a9c">${esc(input.ownerName)} scheduled this report to arrive ${esc(input.cadence)}, and can change or stop it on the <a href="${esc(input.manageLink)}" style="color:#5b4bb7">Reports page</a>.</p>`,
     `</td></tr></table></div>`,
   ].join("");

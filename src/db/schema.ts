@@ -915,10 +915,9 @@ export const brands = pgTable(
     // A stored account list would be a cache of a fact that changes upstream. See
     // `src/portal/brand-accounts.ts`.
     projectIds: jsonb("project_ids"), // string[] of Notion page ids, or NULL = all
-    // The metric client reports show as their "Key result" (and its cost), instead of Meta's
-    // objective-dependent Results: a portal report column key from `KEY_RESULT_METRICS`
-    // (`src/portal/report-columns.ts`). NULL = the default, purchases. Applied as additive DDL:
-    //   ALTER TABLE brands ADD COLUMN IF NOT EXISTS report_result_metric text;
+    // RETIRED the day it shipped: client reports name the event they count (purchases,
+    // registrations, leads) rather than an admin-chosen "Key result". No code reads or writes it;
+    // kept, not dropped, for the same reason as `website` — it holds only NULLs.
     reportResultMetric: text("report_result_metric"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },

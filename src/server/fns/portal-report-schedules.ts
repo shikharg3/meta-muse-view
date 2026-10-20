@@ -127,7 +127,7 @@ async function compose(
   if (to.length === 0) return "No recipient can see everything in this report any more.";
 
   const window = periodWindow(row.period as SchedulePeriod, today);
-  const { columns, breakdown, granularity, campaignIds, layout, csvFormat } = config.data;
+  const { columns, breakdown, granularity, campaignIds, layout } = config.data;
   const report = await buildRows(coverage.scope, window, {
     campaignIds,
     breakdown,
@@ -147,7 +147,6 @@ async function compose(
     breakdown,
     granularity,
     layout,
-    csvFormat,
     days: "custom",
     customFrom: window.since,
     customTo: window.until,
@@ -163,7 +162,7 @@ async function compose(
     config: config.data,
     report,
     link,
-    csvLink: `${link}&download=csv`,
+    downloadLink: `${link}&download=xlsx`,
     manageLink: `${portalUrl}/reports`,
   });
   return {

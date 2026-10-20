@@ -109,7 +109,6 @@ const brand = (id: string, commission: number | null): ScopedBrand => ({
   pageName: null,
   pageAvatarUrl: null,
   commission: since(commission),
-  reportResultMetric: null,
   accountIds: [],
 });
 

@@ -24,7 +24,6 @@ import {
   bulkCampaignPresentation,
   fetchCampaignPresentation,
   fetchPortalUsers,
-  fetchReportResultOptions,
   removeBrand,
   removeCampaignCommission,
   removeDefaultCommission,
@@ -121,22 +120,10 @@ export const saveBrand = defineOp({
      */
     pageName: z.string().nullable().optional(),
     pageAvatarUrl: z.string().nullable().optional(),
-    /** The client's Key result in reports. Omitted = unchanged, `null` = the default. */
-    reportResultMetric: z.string().nullable().optional(),
   }),
   handler: async (input) =>
     (await refuseIfWithheld(() => (input.id ? [{ scope: "brand", targetId: input.id }] : []))) ??
     upsertBrand(input),
-});
-
-/** The Key results an admin may pick for a client, with each one's recent volume. */
-export const listReportResultOptions = defineOp({
-  name: staffName("listReportResultOptions"),
-  mode: "read",
-  input: z.object({ brandId: z.string().min(1) }),
-  handler: async (input) =>
-    (await refuseIfWithheld(() => [{ scope: "brand", targetId: input.brandId }])) ??
-    fetchReportResultOptions(input),
 });
 
 export const deleteBrand = defineOp({

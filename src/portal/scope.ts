@@ -71,11 +71,6 @@ export interface ScopedBrand {
    * agency default throughout.
    */
   commission: DefaultCommissionPeriod[];
-  /**
-   * The report column key its "Key result" shows (`KEY_RESULT_METRICS`); null = the default.
-   * Chosen by an admin per client (`brands.report_result_metric`).
-   */
-  reportResultMetric: string | null;
   accountIds: string[];
 }
 
@@ -392,7 +387,6 @@ async function brandScope(
       name: b.name,
       pageName: b.pageName,
       pageAvatarUrl: b.pageAvatarUrl,
-      reportResultMetric: b.reportResultMetric,
       accountIds: usable,
     };
     // Groups are formed over the owner's WHOLE board, so a Brand has the same members and name in

@@ -14,11 +14,8 @@ import {
   breakdownOf,
   columnLeaves,
   DEFAULT_PORTAL_REPORT_COLUMNS,
-  expandKeyResults,
   isDedupedField,
   isStructureBreakdown,
-  KEY_RESULT_METRICS,
-  keyResultMetric,
   knownColumnKeys,
   portalColumn,
   type ColumnKind,
@@ -123,10 +120,7 @@ export interface PortalReportRequest {
   campaignIds?: string[];
   breakdown: PortalReportBreakdown;
   granularity: PortalReportGranularity;
-  /**
-   * Catalog keys. Unknown keys are dropped; none left (or none given) means the defaults. The Key
-   * result stand-ins (`results`, `cost_per_result`) become each client's chosen metric.
-   */
+  /** Catalog keys. Unknown keys are dropped; none left (or none given) means the defaults. */
   columns?: readonly string[];
   /** Lay a split report out by row label: zero-fill every period and return `sections`. */
   sections?: boolean;
@@ -1221,19 +1215,6 @@ async function readCampaignDays(
   return out;
 }
 
-/**
- * The Key result metrics of the clients behind `campaignIds`, in catalog order: what the Key result
- * stand-ins become (`expandKeyResults`). Never empty, so an empty report still names its columns.
- */
-function keyResultsOf(scope: PortalScope, campaignIds: readonly string[]): string[] {
-  const stored = new Map(scope.brands.map((b) => [b.id, b.reportResultMetric]));
-  const chosen = new Set(
-    campaignIds.map((id) => keyResultMetric(stored.get(scope.brandOf.get(id) ?? ""))),
-  );
-  if (chosen.size === 0) chosen.add(keyResultMetric(null));
-  return KEY_RESULT_METRICS.map((m) => m.key).filter((k) => chosen.has(k));
-}
-
 /** Every day of the window, as `periodOf` labels it, once each and in order. */
 function windowPeriods(w: DateWindow, periodOf: (date: string) => string | null): string[] {
   const out: string[] = [];
@@ -1258,10 +1239,7 @@ export async function buildRows(
     (id) => (wanted.size === 0 || wanted.has(id)) && scope.brandOf.has(id),
   );
 
-  const plan = planReport(
-    req.breakdown,
-    expandKeyResults(req.columns ?? [], keyResultsOf(scope, campaignIds)),
-  );
+  const plan = planReport(req.breakdown, req.columns);
   const shell = {
     columns: plan.columns.map(({ key, label, kind }) => ({ key, label, kind })),
     dimension: { key: req.breakdown, label: breakdownOf(req.breakdown).label },

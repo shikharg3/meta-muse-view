@@ -49,7 +49,6 @@ const scopeWith = (schedules: {
       pageName: null,
       pageAvatarUrl: null,
       commission: schedules.brand ?? [],
-      reportResultMetric: null,
       accountIds: [],
     },
   ],
