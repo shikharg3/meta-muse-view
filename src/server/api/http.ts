@@ -17,6 +17,8 @@ import { streamPortalChatAs, type PortalAnswer } from "@/server/fns/portal-view-
 import {
   claimDueReports,
   claimInput,
+  sendNowInput,
+  sendScheduleNow,
   settleInput,
   settleReports,
 } from "@/server/fns/portal-report-schedules";
@@ -55,13 +57,16 @@ const PORTAL_CHAT_STREAM_PATH = `${PREFIX}portal/chat/stream`;
 /** The same assistant for an admin previewing a client, on the STAFF audience (`viewPortalAs`). */
 const VIEW_AS_CHAT_STREAM_PATH = `${PREFIX}viewPortalAs/chat/stream`;
 /**
- * The scheduled-report sweep's two calls, from the Base44 `report-schedules` function on the STAFF
+ * The scheduled-report sweep's calls, from the Base44 `report-schedules` function on the STAFF
  * token (`src/server/fns/portal-report-schedules.ts`). The only staff routes with no actor: a
  * workflow has no signed-in user to assert, and these act on every schedule rather than for anyone.
- * They can only send what is due, to whom it is due — nothing a caller passes widens either.
+ * Claim and settle can only send what is due, to whom it is due — nothing a caller passes widens
+ * either. Send-now builds one schedule's email when the address the function signed in (`email`)
+ * owns it; it is not an actor here, because a client is not a staff user.
  */
 const REPORT_SCHEDULES_CLAIM_PATH = `${PREFIX}report-schedules/claim`;
 const REPORT_SCHEDULES_SETTLE_PATH = `${PREFIX}report-schedules/settle`;
+const REPORT_SCHEDULES_SEND_NOW_PATH = `${PREFIX}report-schedules/send-now`;
 
 /**
  * Every op the DOT Analytics admin console calls, through its `staff` and `app-users` functions.
@@ -364,8 +369,20 @@ async function handlePortalRequest(
   }
 }
 
-/** The sweep's claim (`claim` true) or settle call — see `REPORT_SCHEDULES_CLAIM_PATH`. */
-async function handleReportSchedules(request: Request, claim: boolean): Promise<Response> {
+type ReportSchedulesCall = "claim" | "settle" | "send-now";
+
+// A Map, not an object: the key is the request's own path.
+const REPORT_SCHEDULES_CALLS = new Map<string, ReportSchedulesCall>([
+  [REPORT_SCHEDULES_CLAIM_PATH, "claim"],
+  [REPORT_SCHEDULES_SETTLE_PATH, "settle"],
+  [REPORT_SCHEDULES_SEND_NOW_PATH, "send-now"],
+]);
+
+/** One of the sweep's calls — see `REPORT_SCHEDULES_CLAIM_PATH`. */
+async function handleReportSchedules(
+  request: Request,
+  call: ReportSchedulesCall,
+): Promise<Response> {
   if (request.method !== "POST") return fail(405, "method_not_allowed", "POST only.");
   let raw: unknown;
   try {
@@ -373,11 +390,14 @@ async function handleReportSchedules(request: Request, claim: boolean): Promise<
   } catch {
     return fail(400, "bad_request", "Body must be JSON.");
   }
-  const op = claim ? "report-schedules/claim" : "report-schedules/settle";
+  const op = `report-schedules/${call}`;
   try {
-    const data = claim
-      ? { emails: await claimDueReports(claimInput.parse(raw).portalUrl) }
-      : await settleReports(settleInput.parse(raw).results);
+    const data =
+      call === "claim"
+        ? { emails: await claimDueReports(claimInput.parse(raw).portalUrl) }
+        : call === "settle"
+          ? await settleReports(settleInput.parse(raw).results)
+          : await sendScheduleNow(sendNowInput.parse(raw));
     return Response.json({ ok: true, data });
   } catch (e) {
     return errorResponse(op, e);
@@ -432,12 +452,8 @@ export async function handleApiRequest(request: Request): Promise<Response | nul
 
   if (audience === "portal") return handlePortalRequest(request, url, startedAt);
 
-  if (
-    url.pathname === REPORT_SCHEDULES_CLAIM_PATH ||
-    url.pathname === REPORT_SCHEDULES_SETTLE_PATH
-  ) {
-    return handleReportSchedules(request, url.pathname === REPORT_SCHEDULES_CLAIM_PATH);
-  }
+  const scheduleCall = REPORT_SCHEDULES_CALLS.get(url.pathname);
+  if (scheduleCall) return handleReportSchedules(request, scheduleCall);
 
   // Outside the op's try/catch, so an unreachable database here would otherwise escape to
   // `src/server.ts` and be answered with the HTML error page — a machine caller must always get

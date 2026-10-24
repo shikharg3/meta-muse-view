@@ -228,22 +228,28 @@ last 30 days (the range the portal opens on), signed in — with the fix next to
 and a _Preview as them_ button; a row whose check finds nothing to show carries a warning.
 
 **Roles.** Every account is a **Super admin**, an **Admin** or a **Member**, shown in the Role
-column and changed from it, with a confirmation; nobody can change their own.
+column; nobody can change their own. The Role menu gives **Admin** or **Member** only, with a
+confirmation: super admins are made in MetaConsole, never here (`app-users` refuses `superadmin`).
 
-| role        | Base44 role | VPS `users` row        | can                                                       |
-| ----------- | ----------- | ---------------------- | --------------------------------------------------------- |
-| Member      | `user`      | none, or `member`      | the portal: only the clients, brands and campaigns given  |
-| Admin       | `admin`     | `admin`, approved      | this console, except anything a super admin restricted    |
-| Super admin | `admin`     | `superadmin`, approved | everything, including restricting and making super admins |
+| role        | Base44 role | VPS `users` row        | can                                                      |
+| ----------- | ----------- | ---------------------- | -------------------------------------------------------- |
+| Member      | `user`      | none, or `member`      | the portal: only the clients, brands and campaigns given |
+| Admin       | `admin`     | `admin`, approved      | this console, except anything a super admin restricted   |
+| Super admin | `admin`     | `superadmin`, approved | everything, including restricting                        |
 
 The console takes both halves: the Base44 `admin` role (`staff` checks it) and an approved admin
 or superadmin row on the VPS (`requireAdmin`). The `app-users` function keeps them together — it
 calls `setConsoleRole` as the acting admin first (the rules from `roleChangeError`: a super admin
-is made or unmade only by a super admin; a `console.role` audit entry; making an admin provisions
-and approves the row), then sets the Base44 role. The VPS row is also MetaConsole's, so the role
-here is the role there: a super admin here is a MetaConsole superadmin (finance, password
-resets). An Admin whose VPS row is missing or unapproved (made admin in the Base44 dashboard
-directly) carries a warning and a one-click _Approve_.
+is unmade only by a super admin; a `console.role` audit entry; making an admin provisions and
+approves the row), then sets the Base44 role. The VPS row is also MetaConsole's, so the role here
+is the role there. An Admin whose VPS row is missing or unapproved (made admin in the Base44
+dashboard directly) carries a warning and a one-click _Approve_.
+
+**Super admins are invisible to admins.** For a caller who is not a super admin, `app-users` `list`
+leaves out accounts whose VPS row is `superadmin`, and `listPortalUsers` leaves out portal logins
+with a superadmin's address (`withoutSuperadminLogins`), so they appear nowhere in the console —
+Users, Home, search, _View as_, a client's viewers. Super admins see each other. `listUsers` itself
+is unchanged: `app-users` needs every row to know who to leave out, and MetaConsole reads it too.
 
 **Restricting.** A super admin can restrict a whole client, one brand, or single campaigns
 (_Restrict_ on the client page, its brand rows and its campaign rows; `setRestriction`, table
@@ -403,23 +409,29 @@ change with the breakdown. Hours and age bands list in their own order. On top o
   only in `portal_report_templates`; brand and campaign ids are filters re-applied over the
   caller's scope on load, so a template never reaches anything its owner has since lost.
 - **Schedules** (_Schedule email_) email the report daily, weekly (a weekday) or monthly (day
-  1-28) at an hour on the creator's browser time zone. Each email covers a period resolved on the
-  day it is sent — yesterday, the last 7/14/30 days, last week (Mon–Sun) or last month — always
-  complete days. The email is the figures in a table (up to 25 rows, or whole sections, plus the
-  total), an _Open report_ button — `/reports?r=<base64url config>` opens that exact report, same
-  filters and dates — and _Download Excel_, the same link plus `&download=xlsx`, which opens it
-  and downloads it as a formatted spreadsheet in the schedule's layout. Base44's mail cannot
-  attach files, and a stored file would hand client figures to anyone holding its URL. Signed out,
-  the login returns to the link (`returnTo`).
-- **Recipients** are portal logins whose OWN grants cover every campaign in the report
-  (`portalReportRecipients`). Checked on save and again before every send, so someone who loses
-  access drops out of the next email, and the schedule says so.
+  1-28) at an hour on the creator's browser time zone. The period each email covers is not
+  picked: it follows the cadence (`PERIOD_FOR_CADENCE`) — daily covers yesterday, weekly last week
+  (Mon–Sun), monthly last month — always complete days. The email is small whatever the report
+  holds: the report's totals in one column and a _Download Excel_ button. The file is the whole
+  report, built on the VPS (`src/server/fns/portal-report-xlsx.ts`, a cell-for-cell port of the
+  app's `src/lib/reportXlsx.js` — keep the two in step) and stored by the function in Base44's
+  public storage (`UploadFile`): anyone holding the link can download it, which is what lets a
+  recipient without a portal login open it. A report with no rows sends "No delivery in this
+  period." and no file. Emails sent before this linked `/reports?r=<config>` (`&download=`), which
+  the Reports page still opens.
+- **Recipients** are addresses the owner types — nobody is suggested, and they need no portal
+  login (`recipient_emails`, at most 25). The owner is checked at every send: an owner who has lost
+  the report's brands sends nothing.
+- **Send now** (the paper-plane on a schedule, then _Send now_) emails it at once to every
+  recipient, covering the same period the next scheduled email would. It does not touch the day's
+  claim, so the regular email still goes, and its outcome shows as the schedule's last run. Hidden
+  while an admin previews a client: the email would go out in the client's name.
 
 Ops (all `portal*`, the caller's own rows only): `portalReportTemplates`,
 `portalSaveReportTemplate`, `portalDeleteReportTemplate`, `portalReportSchedules`,
-`portalSaveReportSchedule`, `portalDeleteReportSchedule`, `portalReportRecipients`. Refusals a
-person can act on ("you already have a template called …") come back as `{ error }` in `data`.
-An admin previewing a client can use them too; each write is audited as `portal.view_as.write`.
+`portalSaveReportSchedule`, `portalDeleteReportSchedule`. Refusals a person can act on ("you
+already have a template called …") come back as `{ error }` in `data`. An admin previewing a client
+can use them too; each write is audited as `portal.view_as.write`.
 
 **Who sends the email.** The VPS has no mail and Base44 cannot read the figures, so:
 
@@ -427,19 +439,27 @@ An admin previewing a client can use them too; each write is audited as `portal.
 workflow "Send scheduled reports" (cron 2 * * * *, UTC)
   └─▶ function report-schedules ──VPS_API_TOKEN──▶ POST /api/v1/report-schedules/claim
         │                                            claims due schedules (last_run_date, one
-        │                                            conditional UPDATE), builds each report,
-        │                                            returns finished emails
+        │                                            conditional UPDATE), builds each report and
+        │                                            its .xlsx, returns finished emails
+        ├─ Core.UploadFile (the .xlsx), its URL into the email, then
         ├─ Core.SendEmail (service role), one per recipient
         └──────────────────────────────VPS_API_TOKEN──▶ POST /api/v1/report-schedules/settle
+
+Reports page, Send now
+  └─▶ function report-schedules {action:"sendNow", scheduleId}
+        ├──VPS_API_TOKEN──▶ POST /api/v1/report-schedules/send-now {scheduleId, email: signed-in}
+        │                     one schedule's email, only for its owner's address; no claim
+        └─ UploadFile, SendEmail, settle — as above
 ```
 
 Delivery is at most once: the day is claimed before the report is built, so overlapping or
 repeated runs cannot send twice, and a failure is recorded on the schedule (shown under it on the
-Reports page) rather than retried into a duplicate. The two routes are the only staff routes that
-take no actor. The function refuses a signed-in non-admin; an admin can run it by hand
-(`base44.functions.invoke('report-schedules')`) to send whatever is due now. Base44 limits how many
-emails one address gets from the app per hour (about three) — a person on several schedules at
-the same hour may get "Couldn't deliver to …" on the later ones.
+Reports page) rather than retried into a duplicate. A file that cannot be stored fails that whole
+email. The three routes are the only staff routes that take no actor. For the sweep the function
+refuses a signed-in non-admin; an admin can run it by hand (`base44.functions.invoke('report-schedules')`)
+to send whatever is due now. Base44 limits how many emails one address gets from the app per hour
+(about three) — a person on several schedules at the same hour may get "Couldn't deliver to …" on
+the later ones.
 
 The workflow was created through the Base44 Apps API (`POST /api/apps/{app}/workflows`); its
 definition is mirrored in `base44-portal/workflows/send-scheduled-reports.jsonc`. Runs:

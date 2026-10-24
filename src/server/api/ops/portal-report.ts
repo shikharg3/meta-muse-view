@@ -5,12 +5,11 @@ import {
   PORTAL_REPORT_BREAKDOWN_KEYS,
   PORTAL_REPORT_CATALOG,
 } from "@/portal/report-columns";
-import { reportConfig, scheduleInput, templateInput } from "@/portal/report-schedule";
+import { scheduleInput, templateInput } from "@/portal/report-schedule";
 import { fetchPortalReport } from "@/server/fns/portal-report";
 import {
   deleteReportSchedule,
   deleteReportTemplate,
-  fetchReportRecipients,
   fetchReportSchedules,
   fetchReportTemplates,
   saveReportSchedule,
@@ -99,15 +98,4 @@ export const portalDeleteReportSchedule = defineOp({
   mode: "write",
   input: idOnly,
   handler: (input) => deleteReportSchedule(input),
-});
-
-/**
- * Who a report on this selection may be emailed to: approved portal logins whose own grants show
- * every campaign in it, the caller first. Names and addresses only.
- */
-export const portalReportRecipients = defineOp({
-  name: "portalReportRecipients",
-  mode: "read",
-  input: reportConfig.pick({ brandIds: true, campaignIds: true }),
-  handler: (input) => fetchReportRecipients(input),
 });

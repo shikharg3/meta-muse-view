@@ -14,9 +14,10 @@ import { clearViewAs, getViewAs } from "@/lib/viewAs";
  * `functions.fetch` rather than `functions.invoke`: invoke returns the raw axios response and
  * throws on any non-2xx, which would bury the error envelope the backend deliberately sends.
  *
- * The one exception to "only the portal functions": while an agency admin is previewing the portal
+ * Two exceptions to "only the portal functions": while an agency admin is previewing the portal
  * as a client (`@/lib/viewAs`), the same ops go through the staff function's `viewPortalAs`
- * instead (see `callPortalAs`), and assistant turns through `staff-stream`.
+ * instead (see `callPortalAs`), and assistant turns through `staff-stream`; and a scheduled
+ * report's Send now goes to the `report-schedules` function, which sends the email.
  */
 
 /**
@@ -87,6 +88,40 @@ export async function callPortal(op, data, { keepalive = false } = {}) {
   if (enveloped && body.ok === true) return body.data;
   const info = readError(enveloped ? body.error : null, op, res.status);
   if (!enveloped || res.status >= 500) reportFailure(op, info.code, res.status);
+  throw new PortalError(op, info, res.status);
+}
+
+/**
+ * Email one of the signed-in person's scheduled reports now, through the `report-schedules`
+ * function that also sends the hourly ones. Resolves to `{ sent, failed }` — addresses reached and
+ * not — or throws `PortalError` with a reason to show ("Only the person who set up this schedule
+ * can send it."). Refused while previewing as a client: the email would go out in their name.
+ */
+export async function sendReportScheduleNow(scheduleId) {
+  const op = "report-schedules/sendNow";
+  if (getViewAs()) {
+    throw new PortalError(op, {
+      code: "view_as",
+      message: "Only the client can send their own reports.",
+    });
+  }
+  let res;
+  try {
+    res = await base44.functions.fetch("/report-schedules", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "sendNow", scheduleId }),
+    });
+  } catch (e) {
+    reportFailure(op, thrownCode(e), 0);
+    throw e;
+  }
+  const body = await res.json().catch(() => null);
+  if (body && typeof body === "object" && body.ok === true) {
+    return { sent: Number(body.sent) || 0, failed: Number(body.failed) || 0 };
+  }
+  const info = readError(body?.error, op, res.status);
+  if (!body || res.status >= 500) reportFailure(op, info.code, res.status);
   throw new PortalError(op, info, res.status);
 }
 
@@ -171,7 +206,9 @@ export async function streamPortalChat({ brandId, messages, signal, onEvent }) {
     res = await base44.functions.fetch(viewAs ? "/staff-stream" : "/portal-stream", {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/x-ndjson" },
-      body: JSON.stringify(viewAs ? { email: viewAs.email, brandId, messages } : { brandId, messages }),
+      body: JSON.stringify(
+        viewAs ? { email: viewAs.email, brandId, messages } : { brandId, messages },
+      ),
       signal,
     });
   } catch (e) {
@@ -181,7 +218,11 @@ export async function streamPortalChat({ brandId, messages, signal, onEvent }) {
 
   if (!res.ok || !res.body) {
     const body = await res.json().catch(() => null);
-    const info = readError(body && typeof body === "object" ? body.error : null, "portalChat", res.status);
+    const info = readError(
+      body && typeof body === "object" ? body.error : null,
+      "portalChat",
+      res.status,
+    );
     const enveloped = body && typeof body === "object" && "ok" in body;
     if (!enveloped || res.status >= 500) reportFailure("portalChat", info.code, res.status);
     if (viewAs && STAFF_REFUSALS.includes(info.code)) {

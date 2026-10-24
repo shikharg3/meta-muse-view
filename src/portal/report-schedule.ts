@@ -73,28 +73,32 @@ export const templateInput = z.object({
 });
 export type TemplateInput = z.infer<typeof templateInput>;
 
-/** The window each scheduled send covers, resolved on the day it runs. Always complete days. */
-export const SCHEDULE_PERIODS = [
-  "yesterday",
-  "last_7",
-  "last_14",
-  "last_30",
-  "last_week",
-  "last_month",
-] as const;
+/**
+ * The window each scheduled send covers, resolved on the day it runs. Always complete days. Not
+ * chosen: a schedule's cadence decides it (`PERIOD_FOR_CADENCE`), so a weekly email always covers
+ * last week and no two sends overlap or leave a gap.
+ */
+export const SCHEDULE_PERIODS = ["yesterday", "last_week", "last_month"] as const;
 export type SchedulePeriod = (typeof SCHEDULE_PERIODS)[number];
 
 export const PERIOD_LABELS: Record<SchedulePeriod, string> = {
   yesterday: "Yesterday",
-  last_7: "Last 7 days",
-  last_14: "Last 14 days",
-  last_30: "Last 30 days",
   last_week: "Last week (Mon–Sun)",
   last_month: "Last month",
 };
 
 export const CADENCES = ["daily", "weekly", "monthly"] as const;
 export type Cadence = (typeof CADENCES)[number];
+
+/** The period each cadence's email covers. */
+export const PERIOD_FOR_CADENCE: Record<Cadence, SchedulePeriod> = {
+  daily: "yesterday",
+  weekly: "last_week",
+  monthly: "last_month",
+};
+
+/** At most this many addresses per schedule. */
+export const MAX_RECIPIENTS = 25;
 
 /** When a schedule runs. `weekday` is 1=Mon … 7=Sun; `monthDay` 1-28 (every month has one). */
 export interface ScheduleTiming {
@@ -110,16 +114,19 @@ export const scheduleInput = z
     id: z.string().min(1).optional(),
     name: z.string().trim().min(1, "Name the schedule.").max(80),
     config: reportConfig,
-    period: z.enum(SCHEDULE_PERIODS),
     cadence: z.enum(CADENCES),
     weekday: z.number().int().min(1).max(7).nullable().optional(),
     monthDay: z.number().int().min(1).max(28).nullable().optional(),
     hour: z.number().int().min(0).max(23),
     timezone: z.string().min(1).max(64).refine(isTimeZone, "Unknown time zone."),
-    recipientIds: z
-      .array(z.string().min(1).max(200))
+    /**
+     * Any address, typed by the owner — not only portal logins: the email carries the totals and
+     * a link to the Excel file, and needs no sign-in to read.
+     */
+    recipients: z
+      .array(z.string().trim().toLowerCase().email("That isn't an email address.").max(254))
       .min(1, "Add at least one recipient.")
-      .max(25, "A schedule can go to at most 25 people."),
+      .max(MAX_RECIPIENTS, `A schedule can go to at most ${MAX_RECIPIENTS} addresses.`),
     active: z.boolean(),
   })
   .superRefine((s, ctx) => {
@@ -136,7 +143,7 @@ export const scheduleInput = z
     // not carry a stale weekday that a later reader could mistake for meaningful.
     weekday: s.cadence === "weekly" ? (s.weekday ?? null) : null,
     monthDay: s.cadence === "monthly" ? (s.monthDay ?? null) : null,
-    recipientIds: [...new Set(s.recipientIds)],
+    recipients: [...new Set(s.recipients)],
   }));
 export type ScheduleInput = z.infer<typeof scheduleInput>;
 
@@ -191,12 +198,6 @@ export function periodWindow(period: SchedulePeriod, today: string): DateWindow 
   switch (period) {
     case "yesterday":
       return windowFromDates(yesterday, yesterday);
-    case "last_7":
-      return windowFromDates(addDays(today, -7), yesterday);
-    case "last_14":
-      return windowFromDates(addDays(today, -14), yesterday);
-    case "last_30":
-      return windowFromDates(addDays(today, -30), yesterday);
     case "last_week": {
       const monday = addDays(today, -(isoWeekday(today) - 1));
       return windowFromDates(addDays(monday, -7), addDays(monday, -1));

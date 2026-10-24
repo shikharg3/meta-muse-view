@@ -1283,22 +1283,21 @@ export const portalReportTemplates = pgTable(
 );
 
 /**
- * A portal report emailed on a schedule, to portal users who can see everything in it.
+ * A portal report emailed on a schedule, to whatever addresses its owner typed.
  *
  * The clock is Base44's: an hourly workflow calls the `report-schedules` function, which asks the
- * VPS which schedules are due (`POST /api/v1/report-schedules/claim`, staff token), sends what it is
- * handed with Base44's `SendEmail`, and reports back (`…/settle`). See
- * `src/server/fns/portal-report-schedules.ts`.
+ * VPS which schedules are due (`POST /api/v1/report-schedules/claim`, staff token), stores each
+ * report's Excel file and sends what it is handed with Base44's `SendEmail`, and reports back
+ * (`…/settle`). See `src/server/fns/portal-report-schedules.ts`.
  *
  * `hour` is on the schedule's own `timezone` wall clock (the creator's browser zone), and
  * `last_run_date` — that zone's calendar date — is the idempotency claim, exactly as
  * `ask_schedules` uses it: it is set before anything is sent, so an overlapping or repeated sweep
  * cannot send the same day twice. `config` is the builder configuration WITHOUT a date range;
- * `period` names the window each send covers, resolved on the day it runs.
+ * `period` names the window each send covers and always follows `cadence` (`PERIOD_FOR_CADENCE`).
  *
- * `recipient_ids` are `portal_users` ids. They are re-checked on every send: a recipient is mailed
- * only while their own grants cover every campaign in the report, so a schedule outliving
- * someone's access cannot keep delivering to them. Applied as additive DDL on `meta`:
+ * `recipient_emails` are addresses, not logins: the owner may send their own figures to anyone.
+ * Applied as additive DDL on `meta`:
  *   CREATE TABLE IF NOT EXISTS portal_report_schedules (
  *     id text PRIMARY KEY,
  *     portal_user_id text NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
@@ -1320,6 +1319,15 @@ export const portalReportTemplates = pgTable(
  *     updated_at timestamptz NOT NULL DEFAULT now());
  *   CREATE INDEX IF NOT EXISTS portal_report_schedules_user_idx
  *     ON portal_report_schedules (portal_user_id);
+ * then, when recipients became addresses and the period followed the cadence:
+ *   ALTER TABLE portal_report_schedules
+ *     ADD COLUMN IF NOT EXISTS recipient_emails text[] NOT NULL DEFAULT '{}';
+ *   UPDATE portal_report_schedules s SET recipient_emails = ARRAY(
+ *       SELECT lower(u.email) FROM unnest(s.recipient_ids) WITH ORDINALITY AS r(id, n)
+ *       JOIN portal_users u ON u.id = r.id ORDER BY r.n)
+ *     WHERE s.recipient_emails = '{}';
+ *   UPDATE portal_report_schedules SET period = CASE cadence WHEN 'daily' THEN 'yesterday'
+ *     WHEN 'weekly' THEN 'last_week' ELSE 'last_month' END;
  */
 export const portalReportSchedules = pgTable(
   "portal_report_schedules",
@@ -1330,13 +1338,19 @@ export const portalReportSchedules = pgTable(
       .references(() => portalUsers.id, { onDelete: "cascade" }),
     name: text("name").notNull(),
     config: jsonb("config").notNull(),
-    period: text("period").notNull(), // `SchedulePeriod`
+    period: text("period").notNull(), // `SchedulePeriod`, always `PERIOD_FOR_CADENCE[cadence]`
     cadence: text("cadence").notNull(), // "daily" | "weekly" | "monthly"
     weekday: integer("weekday"), // 1=Mon … 7=Sun; only read when cadence = "weekly"
     monthDay: integer("month_day"), // 1-28; only read when cadence = "monthly"
     hour: integer("hour").notNull(), // 0-23 on `timezone`'s clock
     timezone: text("timezone").notNull(), // IANA zone
+    // RETIRED when recipients became typed addresses (`recipient_emails`): no code reads or writes
+    // it. Kept so the live column and this schema agree and a push proposes no drop.
     recipientIds: text("recipient_ids")
+      .array()
+      .notNull()
+      .default(sql`'{}'::text[]`),
+    recipientEmails: text("recipient_emails")
       .array()
       .notNull()
       .default(sql`'{}'::text[]`),

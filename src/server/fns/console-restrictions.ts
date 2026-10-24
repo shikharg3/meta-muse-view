@@ -200,6 +200,25 @@ export async function withoutWithheldGrants(
   });
 }
 
+/**
+ * Portal logins less super admins' own, for an admin who is not one: the console keeps super
+ * admins out of the other admins' sight (the `app-users` function does the same for sign-in
+ * accounts). A super admin, or any caller off the analytics surface, sees every login.
+ */
+export async function withoutSuperadminLogins<T extends { email: string }>(
+  users: T[],
+): Promise<T[]> {
+  if (currentSurface() !== "analytics") return users;
+  const me = await currentUser();
+  if (!me || isSuperadmin(me.role)) return users;
+  const supers = await db
+    .select({ email: schema.users.email })
+    .from(schema.users)
+    .where(eq(schema.users.role, "superadmin"));
+  const hidden = new Set(supers.map((s) => s.email.trim().toLowerCase()));
+  return users.filter((u) => !hidden.has(u.email.trim().toLowerCase()));
+}
+
 // ── Writes ─────────────────────────────────────────────────────────────────────────────────────
 
 export type Refusal = { ok: false; error: string };

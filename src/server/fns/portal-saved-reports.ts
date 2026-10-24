@@ -1,10 +1,11 @@
-import { and, asc, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, ne, sql } from "drizzle-orm";
 import { db, schema } from "@/db/client";
 import { wallClock } from "@/lib/berlin-time";
 import { currentPortalActor } from "@/portal/context";
 import {
   isDue,
   nextSendDate,
+  PERIOD_FOR_CADENCE,
   reportConfig,
   templateConfig,
   type ReportConfig,
@@ -19,12 +20,11 @@ import {
   narrowToPortalBrands,
   portalBrands,
   portalScope,
-  type PortalActor,
   type PortalScope,
 } from "@/portal/scope";
 
 /**
- * A portal user's saved report templates and report schedules, and who a report may be sent to.
+ * A portal user's saved report templates and report schedules.
  *
  * Every function here acts for `currentPortalActor()` — the signed-in client, or the client an
  * agency admin is previewing — and touches only that login's own rows: each read and write is
@@ -40,14 +40,14 @@ const SCHEDULE_LIMIT = 20;
 
 export type Refusal = { error: string };
 
-// ── Coverage: what a report reaches, and who may receive it ──────────────────────────────────────
+// ── Coverage: what a report reaches ──────────────────────────────────────────────────────────────
 
 export interface Coverage {
   /** The scope narrowed to the report's brands. */
   scope: PortalScope;
   /** The report's brands that are still in scope. */
   brandIds: string[];
-  /** Every campaign the report can include — what a recipient must be able to see. */
+  /** Every campaign the report can include. */
   campaignIds: string[];
 }
 
@@ -81,86 +81,6 @@ export function brandLabel(coverage: Coverage): string {
     .map((b) => b.name);
   if (names.length <= 3) return names.join(", ");
   return `${names.slice(0, 2).join(", ")} +${names.length - 2} more`;
-}
-
-export interface Recipient {
-  id: string;
-  name: string | null;
-  email: string;
-}
-
-/**
- * Whether `actor`'s own grants show every one of `campaignIds`. Scopes are cached per call site
- * (`cache`), because one sweep checks the same login against several schedules.
- */
-export async function covers(
-  actor: PortalActor,
-  campaignIds: readonly string[],
-  cache: Map<string, Promise<PortalScope>>,
-): Promise<boolean> {
-  if (actor.status !== "approved") return false;
-  let scope = cache.get(actor.id);
-  if (!scope) {
-    scope = portalScope(actor);
-    cache.set(actor.id, scope);
-  }
-  const resolved = await scope;
-  return campaignIds.every((id) => canSeeCampaign(resolved, id));
-}
-
-/**
- * Approved portal users who can see every campaign in `coverage` through their OWN grants — the
- * people a report on it may be emailed to.
- *
- * Candidates are narrowed in SQL to logins holding any grant on the report's clients (or on one of
- * its campaigns); each is then resolved like any portal request and kept only if nothing in the
- * report is outside their view. Partial access is not enough: the email is one document, and a
- * recipient who cannot see a campaign in it must not receive its row.
- */
-export async function eligibleRecipients(
-  coverage: Coverage,
-  cache: Map<string, Promise<PortalScope>> = new Map(),
-): Promise<Recipient[]> {
-  const clientIds = [...new Set(coverage.scope.brandOf.values())];
-  const grantMatch = [
-    inArray(schema.portalGrants.targetId, clientIds),
-    inArray(schema.portalGrants.parentId, clientIds),
-    and(
-      eq(schema.portalGrants.scope, "campaign"),
-      inArray(schema.portalGrants.targetId, coverage.campaignIds),
-    ),
-  ];
-  const candidates = await db
-    .selectDistinct({
-      id: schema.portalUsers.id,
-      email: schema.portalUsers.email,
-      name: schema.portalUsers.name,
-      status: schema.portalUsers.status,
-    })
-    .from(schema.portalUsers)
-    .innerJoin(schema.portalGrants, eq(schema.portalGrants.portalUserId, schema.portalUsers.id))
-    .where(and(eq(schema.portalUsers.status, "approved"), or(...grantMatch)));
-
-  const kept: Recipient[] = [];
-  for (const c of candidates) {
-    if (await covers(c, coverage.campaignIds, cache)) {
-      kept.push({ id: c.id, name: c.name, email: c.email });
-    }
-  }
-  return kept.sort((a, b) => (a.name ?? a.email).localeCompare(b.name ?? b.email));
-}
-
-/** The caller's report recipients for a brand/campaign selection: themselves first. */
-export async function fetchReportRecipients(
-  selection: Pick<ReportConfig, "brandIds" | "campaignIds">,
-): Promise<Recipient[]> {
-  const actor = currentPortalActor();
-  const scope = await portalScope(actor);
-  const coverage = reportCoverage(scope, selection);
-  if (!coverage) return [];
-  const cache = new Map([[actor.id, Promise.resolve(scope)]]);
-  const people = await eligibleRecipients(coverage, cache);
-  return [...people.filter((p) => p.id === actor.id), ...people.filter((p) => p.id !== actor.id)];
 }
 
 /** A configuration's ids kept to what the caller can see, or a refusal when no brand remains. */
@@ -295,10 +215,11 @@ export interface ScheduleView extends ScheduleTiming {
   id: string;
   name: string;
   config: ReportConfig;
+  /** The window each email covers — always the cadence's (`PERIOD_FOR_CADENCE`). */
   period: SchedulePeriod;
   timezone: string;
-  /** Still-existing recipients; one deleted since simply drops off. */
-  recipients: Recipient[];
+  /** The addresses it goes to, as the owner typed them. */
+  recipients: string[];
   active: boolean;
   /** The next send, on the schedule's own clock; null while paused. */
   nextSend: { date: string; hour: number } | null;
@@ -309,7 +230,7 @@ export interface ScheduleView extends ScheduleTiming {
 
 type ScheduleRow = typeof schema.portalReportSchedules.$inferSelect;
 
-function viewOf(row: ScheduleRow, people: Map<string, Recipient>, now: Date): ScheduleView | null {
+function viewOf(row: ScheduleRow, now: Date): ScheduleView | null {
   const config = reportConfig.safeParse(row.config);
   if (!config.success) return null;
   const timing: ScheduleTiming = {
@@ -323,12 +244,9 @@ function viewOf(row: ScheduleRow, people: Map<string, Recipient>, now: Date): Sc
     id: row.id,
     name: row.name,
     config: config.data,
-    period: row.period as SchedulePeriod,
+    period: PERIOD_FOR_CADENCE[timing.cadence],
     timezone: row.timezone,
-    recipients: row.recipientIds.flatMap((id) => {
-      const p = people.get(id);
-      return p ? [p] : [];
-    }),
+    recipients: row.recipientEmails,
     active: row.active,
     nextSend: row.active
       ? {
@@ -345,19 +263,6 @@ function viewOf(row: ScheduleRow, people: Map<string, Recipient>, now: Date): Sc
   };
 }
 
-async function peopleById(ids: readonly string[]): Promise<Map<string, Recipient>> {
-  if (ids.length === 0) return new Map();
-  const rows = await db
-    .select({
-      id: schema.portalUsers.id,
-      name: schema.portalUsers.name,
-      email: schema.portalUsers.email,
-    })
-    .from(schema.portalUsers)
-    .where(inArray(schema.portalUsers.id, [...ids]));
-  return new Map(rows.map((r) => [r.id, r]));
-}
-
 export async function fetchReportSchedules(now = new Date()): Promise<ScheduleView[]> {
   const actor = currentPortalActor();
   const rows = await db
@@ -365,9 +270,8 @@ export async function fetchReportSchedules(now = new Date()): Promise<ScheduleVi
     .from(schema.portalReportSchedules)
     .where(eq(schema.portalReportSchedules.portalUserId, actor.id))
     .orderBy(asc(sql`lower(${schema.portalReportSchedules.name})`));
-  const people = await peopleById([...new Set(rows.flatMap((r) => r.recipientIds))]);
   return rows.flatMap((r) => {
-    const v = viewOf(r, people, now);
+    const v = viewOf(r, now);
     return v ? [v] : [];
   });
 }
@@ -382,20 +286,6 @@ export async function saveReportSchedule(
   if (isRefusal(config)) return config;
   const coverage = reportCoverage(scope, config);
   if (!coverage) return { error: "None of the selected campaigns are available to you." };
-
-  // Every recipient must be able to see everything the report can hold — the same rule the sweep
-  // re-applies before each send. Checked here too so the page can say so while the user is there.
-  const allowed = new Set(
-    (await eligibleRecipients(coverage, new Map([[actor.id, Promise.resolve(scope)]]))).map(
-      (r) => r.id,
-    ),
-  );
-  if (input.recipientIds.some((id) => !allowed.has(id))) {
-    return {
-      error:
-        "Some recipients can't see every brand and campaign in this report. Remove them or narrow the report.",
-    };
-  }
 
   const timing: ScheduleTiming = {
     cadence: input.cadence,
@@ -426,10 +316,10 @@ export async function saveReportSchedule(
     const values = {
       name: input.name,
       config,
-      period: input.period,
+      period: PERIOD_FOR_CADENCE[input.cadence],
       ...timing,
       timezone: input.timezone,
-      recipientIds: input.recipientIds,
+      recipientEmails: input.recipients,
       active: input.active,
       lastRunDate,
       updatedAt: now,
@@ -453,7 +343,7 @@ export async function saveReportSchedule(
   });
   if (isRefusal(saved)) return saved;
 
-  const view = viewOf(saved, await peopleById(saved.recipientIds), now);
+  const view = viewOf(saved, now);
   return view ?? { error: "The schedule was saved but could not be read back." };
 }
 

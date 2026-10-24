@@ -12,15 +12,20 @@ import { secrets } from "base44:runtime";
  * - **Their role.** `admin` is what lets the `staff` function through, so it is half of what opens
  *   the console. The other half is an approved admin or superadmin row on the VPS
  *   (`requireAdmin`), and that row is also what makes an admin a SUPER admin. The console shows
- *   three roles — Super admin, Admin, Member — and `setRole` takes one of them.
+ *   three roles — Super admin, Admin, Member — but `setRole` gives only Admin or Member: super
+ *   admins are made in MetaConsole, never here.
+ *
+ * Super admins are hidden from admins who are not one: `list` leaves their accounts out for such a
+ * caller (`listPortalUsers` on the VPS does the same for their portal logins).
  *
  * Reading accounts takes the service role (Base44 lists users only from backend functions), so the
  * caller is gated twice, exactly like `staff`: the Base44 `admin` role here, then the VPS decides —
  * every action first calls a staff op AS the caller (`X-Actor-Email`), and nothing is read or
  * changed unless that call succeeds.
  *
- *   list    → `listUsers` (requireAdmin; also gives each address's staff role/status), then the
- *             Base44 accounts.
+ *   list    → `listUsers` (requireAdmin; also gives each address's staff role/status, the
+ *             caller's included), then the Base44 accounts, less super admins' for a caller who
+ *             is not one.
  *   setRole → `setConsoleRole` (requireAdmin, the role rules — a super admin only by a super admin —
  *             and the audit entry), then the Base44 role: `admin` for a super admin or admin,
  *             `user` for a member. In that order, so a refusal changes nothing, and a Base44 failure
@@ -31,9 +36,9 @@ import { secrets } from "base44:runtime";
 
 /** Base44's own two roles. */
 type AppRole = "admin" | "user";
-/** The console's three, as `setRole` takes them. */
-type ConsoleRole = "superadmin" | "admin" | "member";
-const CONSOLE_ROLES: readonly ConsoleRole[] = ["superadmin", "admin", "member"];
+/** The console's roles that `setRole` may give. Super admin is MetaConsole's to give. */
+type ConsoleRole = "admin" | "member";
+const CONSOLE_ROLES: readonly ConsoleRole[] = ["admin", "member"];
 
 interface Account {
   id: string;
@@ -149,19 +154,24 @@ export default async function (req: Request): Promise<Response> {
     const consoleByEmail = new Map(
       result.users.map((u) => [lower(u.email), { role: u.role, status: u.status }]),
     );
+    // Super admins see each other; an admin who is not one never receives their accounts.
+    const seesSupers = consoleByEmail.get(actor)?.role === "superadmin";
 
     const accounts: Account[] = (await allAccounts(client.asServiceRole.entities.User))
       .filter((u) => !u.is_service && u.email)
-      .map((u) => ({
-        id: u.id,
-        email: lower(u.email),
-        name: u.full_name?.trim() || null,
-        role: u.role === "admin" ? "admin" : "user",
-        createdAt: u.created_date ?? null,
-        verified: u.is_verified !== false,
-        disabled: u.disabled === true,
-        console: consoleByEmail.get(lower(u.email)) ?? null,
-      }));
+      .map(
+        (u): Account => ({
+          id: u.id,
+          email: lower(u.email),
+          name: u.full_name?.trim() || null,
+          role: u.role === "admin" ? "admin" : "user",
+          createdAt: u.created_date ?? null,
+          verified: u.is_verified !== false,
+          disabled: u.disabled === true,
+          console: consoleByEmail.get(lower(u.email)) ?? null,
+        }),
+      )
+      .filter((a) => seesSupers || a.console?.role !== "superadmin");
     return Response.json({ ok: true, data: accounts });
   }
 
@@ -169,7 +179,7 @@ export default async function (req: Request): Promise<Response> {
     const email = typeof body.email === "string" ? lower(body.email) : "";
     const role = CONSOLE_ROLES.find((r) => r === body.role) ?? null;
     if (!EMAIL.test(email) || !role)
-      return fail(400, "bad_request", "Send an email and a role of superadmin, admin or member.");
+      return fail(400, "bad_request", "Send an email and a role of admin or member.");
     if (email === actor) return fail(409, "own_role", "You can't change your own role.");
 
     // Before anything changes: there must be an account to give the role to.

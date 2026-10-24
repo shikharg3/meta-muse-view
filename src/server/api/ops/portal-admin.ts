@@ -10,6 +10,7 @@ import {
   refuseIfWithheld,
   rowMoveTargets,
   updateRestriction,
+  withoutSuperadminLogins,
   withoutWithheldGrants,
   withoutWithheldPresentation,
   withoutWithheldProjects,
@@ -323,7 +324,8 @@ export const deleteDefaultCommission = defineOp({
 export const listPortalUsers = defineOp({
   name: staffName("listPortalUsers"),
   mode: "read",
-  handler: async () => withoutWithheldGrants(await fetchPortalUsers()),
+  handler: async () =>
+    withoutWithheldGrants(await withoutSuperadminLogins(await fetchPortalUsers())),
 });
 
 /** What a grant points at; `parentId` is the brand a `group` grant is held through. */
