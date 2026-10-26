@@ -520,6 +520,12 @@ settleReports ──report_email per scheduled send─────────�
 Writing the file into the sandbox **is** the deploy (auto-committed ~5s). Never run `base44 deploy`,
 `functions deploy`, `create` or `scaffold` against it.
 
+The sandbox is the preview; customers get a change only once it is **Published** in the builder.
+A tab opened before a publish keeps running the old bundle, so `src/components/AppUpdater.jsx`
+checks the published `index.html` every five minutes and when the tab comes back into view: on a
+newer build, the next page change is a full load and an idle tab gets a _Reload_ prompt. Tabs still
+on a build from before the updater shipped need one manual reload.
+
 ```bash
 export BASE44_APP_ID=6a91757327c7555d5f5a8f91
 cat base44-portal/functions/portal/entry.ts \
