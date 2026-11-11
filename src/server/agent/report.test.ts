@@ -5,6 +5,7 @@ import {
   normalizeColumns,
   parseBreakdown,
   resolveRange,
+  FILE_MAX_ROWS,
 } from "./report";
 import type { ReportRowSource } from "./report";
 import type { InsightRow } from "@/meta/types";
@@ -184,6 +185,34 @@ test("buildReport applies a client markup to spend and derived cost metrics", as
   expect(p.subtitle).not.toContain("markup");
   expect(p.subtitle).not.toContain("10%");
   expect(p.markup).toBeCloseTo(0.1, 6);
+});
+
+test("a report run keeps every row its export needs; the card's default cap says what it dropped", async () => {
+  const days = Array.from({ length: 600 }, (_, i) =>
+    new Date(Date.UTC(2025, 0, 1 + i)).toISOString().slice(0, 10),
+  );
+  const src = rowSource({
+    act_1: days.map((d) => row(d, "c1", { spend: "1", impressions: "10" })),
+  });
+  const spec = {
+    accountIds: ["act_1"],
+    since: days[0],
+    until: days[days.length - 1],
+    columns: ["spend"],
+    breakdown: "none" as const,
+    timeIncrement: "1" as const,
+    objectiveByCampaign: {},
+  };
+  const card = await buildReport(src, spec, "Acme");
+  expect(card.rows).toHaveLength(500);
+  expect(card.note).toContain("first 500 of 600 rows");
+  expect(card.totals?.[1]).toBeCloseTo(600, 6);
+
+  const run = await buildReport(src, { ...spec, maxRows: FILE_MAX_ROWS }, "Acme");
+  expect(run.rows).toHaveLength(600);
+  expect(run.rowCount).toBe(600);
+  expect(run.rows[599][0]).toBe(days[599]);
+  expect(run.note ?? "").not.toContain("Showing the first");
 });
 
 test("buildReport exposes de-duplicated funnel event columns and cost-per-event", async () => {

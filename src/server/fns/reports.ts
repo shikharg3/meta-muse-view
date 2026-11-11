@@ -5,6 +5,7 @@ import { resolvePreset } from "@/lib/date-presets";
 import { metric } from "@/lib/report-catalog";
 import { resolveTimeIncrement, type TimeIncrement } from "@/lib/time-increment";
 import {
+  FILE_MAX_ROWS,
   reportForClient,
   resolveRange,
   type ClientReportInput,
@@ -366,7 +367,9 @@ export async function createReportRun(
   const range = resolveRange(params);
   if (!range) return { ok: false, error: "Pick a valid date range." };
 
-  const payload = await reportForClient(params);
+  // A run is the source of its CSV and PDF exports, so it carries every row up to the file cap;
+  // the 500-row default suits an on-screen card and silently cut exports at 500.
+  const payload = await reportForClient(params, FILE_MAX_ROWS);
   if ("error" in payload) return { ok: false, error: payload.error };
 
   const runId = randomUUID();

@@ -293,6 +293,8 @@ export interface BuildSpec {
   markup?: number;
   /** Restrict rows to these campaign ids (empty/undefined = all campaigns). */
   campaignIds?: string[];
+  /** Row cap; default MAX_ROWS, which suits an on-screen card. A file export asks for FILE_MAX_ROWS. */
+  maxRows?: number;
 }
 
 /** Supplies a report's rows for one account. Injected so buildReport stays pure and unit-testable. */
@@ -642,6 +644,8 @@ function resolveMetric(key: string, a: Agg, memo: Map<string, number>): number {
 }
 
 const MAX_ROWS = 500;
+/** Row cap for a report run, the source of its CSV and PDF: far beyond a screen, still a sane payload. */
+export const FILE_MAX_ROWS = 20_000;
 
 /** Download-name suffix per granularity. Meta's key is machine-y; the filename is for a human. */
 const FILENAME_SUFFIX: Record<TimeIncrement, string> = {
@@ -733,7 +737,9 @@ export async function buildReport(
   // Drop buckets Meta returned with nothing in them — a campaign that was live but silent that day
   // is noise in a client report. Filtered BEFORE the cap, or 500 empty rows could crowd out the
   // ones that matter.
-  const limited = order.filter((k) => aggByKey.get(k)!.deliveringRows > 0).slice(0, MAX_ROWS);
+  const delivering = order.filter((k) => aggByKey.get(k)!.deliveringRows > 0);
+  const cap = spec.maxRows ?? MAX_ROWS;
+  const limited = delivering.slice(0, cap);
 
   // Date and dimension are two facts, so they are two columns: one sorts and pivots as a date, the
   // other as a name. They used to share a cell, which made both useless in a spreadsheet.
@@ -797,6 +803,9 @@ export async function buildReport(
     contributors < spec.accountIds.length
       ? `${contributors} of ${spec.accountIds.length} accounts have data in this range.`
       : null,
+    delivering.length > cap
+      ? `Showing the first ${cap} of ${delivering.length} rows; the totals cover all of them.`
+      : null,
     withheld
       ? `${dedupCols.map((k) => metric(k)!.label).join(", ")} withheld where a row covers more than ` +
         `one of Meta's own rows: Meta counts distinct people per day and per account, so these cannot ` +
@@ -839,6 +848,8 @@ export interface ReportArgs {
   timeIncrement: TimeIncrement;
   markup?: number;
   campaignIds?: string[];
+  /** Row cap passed to the engine; omitted = MAX_ROWS, the on-screen card's cap. */
+  maxRows?: number;
 }
 
 /** Load campaign_id → objective for the given accounts (for objective-aware results). */
@@ -898,6 +909,7 @@ export async function runReport(args: ReportArgs): Promise<ReportPayload | { err
     eventByCampaign: await customEventMap(args.accountIds),
     markup: args.markup,
     campaignIds: args.campaignIds,
+    maxRows: args.maxRows,
   };
   const payload = await buildReport(dbRowSource(spec), spec, args.name);
   if (payload.rowCount === 0) {
@@ -987,6 +999,7 @@ export interface ClientReportInput {
  */
 export async function reportForClient(
   input: ClientReportInput,
+  maxRows?: number,
 ): Promise<ReportPayload | { error: string }> {
   const row = await getClientRow(input.clientId);
   if (!row) return { error: "Unknown client." };
@@ -1018,5 +1031,6 @@ export async function reportForClient(
     timeIncrement: bd.timeIncrement,
     markup: input.markup,
     campaignIds,
+    maxRows,
   });
 }
