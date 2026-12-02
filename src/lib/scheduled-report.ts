@@ -112,12 +112,20 @@ export const IDENTITY_COLUMNS: { key: string; label: string; payloadKey: string 
   { key: "dim:adset_id", label: "Ad set ID", payloadKey: "_adset_id" },
   { key: "dim:ad", label: "Ad", payloadKey: "_ad" },
   { key: "dim:ad_id", label: "Ad ID", payloadKey: "_ad_id" },
+  { key: "dim:url", label: "Destination URL", payloadKey: "_url" },
 ];
 
 export const isIdentityColumn = (key: string): boolean => key.startsWith("dim:");
 
 const ENTITY_IDENTITY: Record<string, string[]> = {
-  campaign: ["dim:brand", "dim:account", "dim:account_id", "dim:campaign", "dim:campaign_id"],
+  campaign: [
+    "dim:brand",
+    "dim:account",
+    "dim:account_id",
+    "dim:campaign",
+    "dim:campaign_id",
+    "dim:url",
+  ],
   adset: [
     "dim:brand",
     "dim:account",
@@ -126,6 +134,7 @@ const ENTITY_IDENTITY: Record<string, string[]> = {
     "dim:campaign_id",
     "dim:adset",
     "dim:adset_id",
+    "dim:url",
   ],
   ad: [
     "dim:brand",
@@ -137,6 +146,7 @@ const ENTITY_IDENTITY: Record<string, string[]> = {
     "dim:adset_id",
     "dim:ad",
     "dim:ad_id",
+    "dim:url",
   ],
 };
 

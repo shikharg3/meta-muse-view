@@ -65,6 +65,15 @@ differences, both because the result is a file worked with in a spreadsheet:
 Renames (`renameEntities`) and headers (`projectColumns`) change only what the file shows; the
 data underneath, and the IDs, are untouched.
 
+**Destination URL** (campaign, ad set and ad breakdowns) is where a click on the ad lands: every
+URL the creative can send someone to (`clickDestinations` in `src/lib/creative-links.ts` — the
+link, carousel cards, CTA targets, dynamic-creative URLs; never the displayed domain), exactly as
+configured, tracking parameters and unresolved Meta macros included. Several are joined with
+" | ". An ad shows its own creative's; an ad set or campaign shows those of its ads that spent in
+the window, most spend first, or of its active ads when none spent (`destinationCells`). It is
+the creative as last synced, not as it was on each day of the window. A split copy shows the same
+URL as the row it came from.
+
 UTF-8 with a BOM so Excel reads non-ASCII names. Up to 20,000 rows (`FILE_MAX_ROWS`); a cut is stated
 in the report's note. A window with no delivery sends a one-line message instead of an empty file.
 

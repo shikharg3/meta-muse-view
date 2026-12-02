@@ -14,8 +14,9 @@
  * A recipe may also ask for interrupted days to be modeled (`modeling.ts`); such a report says so in
  * its title and note (`annotateModeled`), and in its file name when the schedule asks.
  */
-import { and, gte, inArray, lte, eq } from "drizzle-orm";
+import { and, gte, inArray, lte, eq, sql } from "drizzle-orm";
 import { db, schema } from "@/db/client";
+import { clickDestinations, type CreativeSpecs } from "@/lib/creative-links";
 import { resolvePreset } from "@/lib/date-presets";
 import { addDays } from "@/lib/range";
 import { csvText } from "@/lib/download";
@@ -74,6 +75,40 @@ export interface EntityDayRow {
   accountId: string;
   entityId: string;
   row: InsightRow;
+}
+
+/** One ad's creative and its spend in the report window, for the Destination URL column. */
+export interface AdLink extends CreativeSpecs {
+  adId: string;
+  adSetId: string;
+  campaignId: string;
+  active: boolean;
+  spend: number;
+}
+
+/**
+ * The Destination URL cell per entity of `level`: every URL a click can land on
+ * (`clickDestinations`), exactly as configured, most-spending ad first, joined with " | ".
+ *
+ * An ad shows its own creative's URLs. An ad set or campaign shows those of its ads that spent in
+ * the window, so a cell names the pages that took the traffic, not every page a paused ad once
+ * used; one with no spending ad falls back to its ACTIVE ads.
+ */
+export function destinationCells(level: EntityLevel, ads: AdLink[]): Map<string, string> {
+  const owner = level === "ad" ? "adId" : level === "adset" ? "adSetId" : "campaignId";
+  const ranked = [...ads].sort((a, b) => b.spend - a.spend || a.adId.localeCompare(b.adId));
+  const spent = new Set(ranked.filter((a) => a.spend > 0).map((a) => a[owner]));
+  const urls = new Map<string, string[]>();
+  for (const a of ranked) {
+    const id = a[owner];
+    if (level !== "ad" && (spent.has(id) ? a.spend <= 0 : !a.active)) continue;
+    let list = urls.get(id);
+    for (const u of clickDestinations(a)) {
+      if (!list) urls.set(id, (list = []));
+      if (!list.includes(u)) list.push(u);
+    }
+  }
+  return new Map([...urls].map(([id, list]) => [id, list.join(" | ")]));
 }
 
 const text = (key: string, label: string): ReportColumn => ({ key, label, kind: "text" });
@@ -152,8 +187,10 @@ export async function composeEntityReport(input: {
   brandOf: Map<string, string> | null;
   /** Move `share` (0–1) of every row into a campaign named `campaign`; see `split.ts`. */
   split?: { share: number; campaign: string } | null;
+  /** Destination URL cell per entity id (`destinationCells`); null = no URL column. */
+  destinations?: Map<string, string> | null;
 }): Promise<ReportPayload> {
-  const { level, meta, whitelist, brandOf, split } = input;
+  const { level, meta, whitelist, brandOf, split, destinations } = input;
   const campaignOf = (id: string) => {
     const base = unsplitId(id);
     return level === "campaign" ? base : meta.get(base)?.campaignId;
@@ -191,6 +228,7 @@ export async function composeEntityReport(input: {
     ...(hasPeriod ? [payload.columns[0]] : []),
     ...(brandOf ? [text("_brand", "Brand")] : []),
     ...CONTEXT[level],
+    ...(destinations ? [text("_url", "Destination URL")] : []),
   ];
   const spendAt = lead.length + metricColumns.findIndex((c) => c.key === "spend");
   const rows = payload.rows
@@ -206,6 +244,7 @@ export async function composeEntityReport(input: {
           meta.get(unsplitId(id)),
           isSplitId(id) ? (split?.campaign ?? "") : null,
         ),
+        ...(destinations ? [destinations.get(unsplitId(id)) ?? ""] : []),
         ...cells.slice(engineLead),
       ];
     })
@@ -292,6 +331,46 @@ async function loadEntityMeta(
     });
   }
   return out;
+}
+
+/** Every ad on these accounts with its creative and its spend in `since`–`until`. */
+async function loadAdLinks(accountIds: string[], since: string, until: string): Promise<AdLink[]> {
+  const [ads, spend] = await Promise.all([
+    db
+      .select({
+        adId: schema.ads.id,
+        adSetId: schema.ads.adSetId,
+        campaignId: schema.adSets.campaignId,
+        status: schema.ads.effectiveStatus,
+        objectStorySpec: schema.adCreatives.objectStorySpec,
+        assetFeedSpec: schema.adCreatives.assetFeedSpec,
+      })
+      .from(schema.ads)
+      .innerJoin(schema.adSets, eq(schema.adSets.id, schema.ads.adSetId))
+      .innerJoin(schema.adCreatives, eq(schema.adCreatives.id, schema.ads.creativeId))
+      .where(inArray(schema.ads.accountId, accountIds)),
+    db
+      .select({
+        adId: schema.insightsDaily.entityId,
+        spend: sql<number>`sum(${schema.insightsDaily.spend})`,
+      })
+      .from(schema.insightsDaily)
+      .where(
+        and(
+          eq(schema.insightsDaily.level, "ad"),
+          inArray(schema.insightsDaily.accountId, accountIds),
+          gte(schema.insightsDaily.date, since),
+          lte(schema.insightsDaily.date, until),
+        ),
+      )
+      .groupBy(schema.insightsDaily.entityId),
+  ]);
+  const spendOf = new Map(spend.map((r) => [r.adId, Number(r.spend)]));
+  return ads.map(({ status, ...a }) => ({
+    ...a,
+    active: status === "ACTIVE",
+    spend: spendOf.get(a.adId) ?? 0,
+  }));
 }
 
 const slug = (s: string): string =>
@@ -483,7 +562,7 @@ export async function buildRecipeReport(
   const def = breakdown === "none" ? null : REPORT_DIMS[breakdown];
   if (def?.source === "entity") {
     const level = def.level;
-    const [meta, insights] = await Promise.all([
+    const [meta, insights, adLinks] = await Promise.all([
       loadEntityMeta(level, n.accountIds),
       db
         .select()
@@ -496,6 +575,10 @@ export async function buildRecipeReport(
             lte(schema.insightsDaily.date, fetch.until),
           ),
         ),
+      // Only when picked: it reads every ad's creative specs on the accounts.
+      recipe.columns.includes("dim:url")
+        ? loadAdLinks(n.accountIds, range.since, range.until)
+        : null,
     ]);
     const whitelist = n.campaignIds ? new Set(n.campaignIds) : null;
     const campaignOf = (id: string) => (level === "campaign" ? id : meta.get(id)?.campaignId);
@@ -520,6 +603,7 @@ export async function buildRecipeReport(
         whitelist,
         brandOf: n.brandOf,
         split: split ? { share: split.percent / 100, campaign: split.campaign } : null,
+        destinations: adLinks ? destinationCells(level, adLinks) : null,
       }),
     );
   }

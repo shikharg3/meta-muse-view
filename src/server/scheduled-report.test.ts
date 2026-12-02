@@ -4,10 +4,12 @@ import type { TimeIncrement } from "@/lib/time-increment";
 import {
   annotateModeled,
   composeEntityReport,
+  destinationCells,
   projectColumns,
   renameEntities,
   reportCsv,
   wholeNumbers,
+  type AdLink,
   type EntityMeta,
 } from "./scheduled-report";
 
@@ -367,4 +369,66 @@ test("only spend, CTR, CPC and CPM keep decimals; every other figure is whole", 
   );
   expect(w.rows[0]).toEqual([10, 2, 0.5, 10, 3, 3]); // 10/3 = 3.33 and 1000/300 = 3.33 → 3
   expect(w.columns.map((c) => c.kind)).toEqual(["money", "pct", "money", "money", "int", "int"]);
+});
+
+const ad = (adId: string, adSetId: string, link: string, spend: number, active = true): AdLink => ({
+  adId,
+  adSetId,
+  campaignId: "c1",
+  active,
+  spend,
+  objectStorySpec: { link_data: { link } },
+});
+
+test("an ad set's URLs are its spending ads', most spend first; with none spending, its live ads'", () => {
+  const ads = [
+    ad("a1", "s1", "https://small.example/", 5),
+    ad("a2", "s1", "https://big.example/?id={{ad.id}}", 50),
+    ad("a3", "s1", "https://paused-but-spent.example/", 1, false),
+    ad("a4", "s1", "https://idle.example/", 0),
+    ad("a5", "s1", "https://big.example/?id={{ad.id}}", 3),
+    ad("a6", "s2", "https://live.example/", 0),
+    ad("a7", "s2", "https://paused.example/", 0, false),
+  ];
+  expect(destinationCells("adset", ads)).toEqual(
+    new Map([
+      [
+        "s1",
+        "https://big.example/?id={{ad.id}} | https://small.example/ | https://paused-but-spent.example/",
+      ],
+      ["s2", "https://live.example/"],
+    ]),
+  );
+  // An ad always shows its own creative, spending or not.
+  expect(destinationCells("ad", ads).get("a7")).toBe("https://paused.example/");
+});
+
+test("the Destination URL column fills per entity, split copies included", async () => {
+  const r = projectColumns(
+    await composeEntityReport({
+      level: "adset",
+      subject: "OneAgency",
+      spec: spec(["spend"], "1", D2, ["act_1"]),
+      rows: [
+        { accountId: "act_1", entityId: "s1", row: insight(D2, 100) },
+        { accountId: "act_1", entityId: "s2", row: insight(D2, 50) },
+      ],
+      meta: new Map([
+        ["s1", meta("Georgia", "c1")],
+        ["s2", meta("Ohio", "c1")],
+      ]),
+      whitelist: null,
+      brandOf: null,
+      split: { share: 0.5, campaign: "Name#2" },
+      destinations: new Map([["s1", "https://a.example/"]]),
+    }),
+    ["dim:adset", "dim:url", "spend"],
+  );
+  expect(r.columns.map((c) => c.label)).toEqual(["Ad set", "Destination URL", "Spend"]);
+  expect(r.rows).toEqual([
+    ["Georgia", "https://a.example/", 50],
+    ["Georgia", "https://a.example/", 50],
+    ["Ohio", "", 25],
+    ["Ohio", "", 25],
+  ]);
 });
