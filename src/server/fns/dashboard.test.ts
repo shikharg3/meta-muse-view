@@ -71,23 +71,30 @@ test("fetchAccounts aggregates insights_daily into KPIs", async () => {
   expect(a.spark.length).toBeGreaterThan(0);
 });
 
-test("fetchBusinessSummary returns live account count and configured business id", async () => {
-  await db.execute(dsql`truncate table accounts, meta_credentials cascade`);
+test("fetchBusinessSummary returns live account count and every connected BM", async () => {
+  await db.execute(dsql`truncate table accounts, meta_connections cascade`);
   await db.insert(schema.accounts).values([
     { id: "act_1", name: "A", currency: "USD", status: "ACTIVE" },
     { id: "act_2", name: "B", currency: "USD", status: "ACTIVE" },
   ]);
-  await db.insert(schema.metaCredentials).values({ id: "singleton", businessId: "biz_42" });
+  const conn = { appSecretEnc: "x", tokenEnc: "y" };
+  await db.insert(schema.metaConnections).values([
+    { id: "c1", label: "DOT", bmId: "42", appId: "1", createdAt: new Date(1_000), ...conn },
+    { id: "c2", label: "Second", bmId: "43", appId: "2", createdAt: new Date(2_000), ...conn },
+  ]);
   const s = await fetchBusinessSummary();
   expect(s.accountCount).toBe(2);
-  expect(s.businessId).toBe("biz_42");
+  expect(s.businesses).toEqual([
+    { label: "DOT", bmId: "42" },
+    { label: "Second", bmId: "43" },
+  ]);
 });
 
-test("fetchBusinessSummary falls back to empty id and zero count when unconfigured", async () => {
-  await db.execute(dsql`truncate table accounts, meta_credentials cascade`);
+test("fetchBusinessSummary reports no businesses and zero count when unconfigured", async () => {
+  await db.execute(dsql`truncate table accounts, meta_connections cascade`);
   const s = await fetchBusinessSummary();
   expect(s.accountCount).toBe(0);
-  expect(s.businessId).toBe("");
+  expect(s.businesses).toEqual([]);
 });
 
 test("accountStatus maps Meta numeric codes to labels", () => {

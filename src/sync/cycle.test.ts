@@ -158,7 +158,7 @@ test("a restart cannot re-trigger a sweep inside the cooldown, and the clock sur
   // The suspension trigger: six deploys in 2.5h, each restarting the worker, each firing a fresh
   // sweep of every account. An in-process timer cannot stop that — the timestamp has to be in the
   // database, because the process is what restarted.
-  await db.execute(sql`truncate table service_health cascade`);
+  await db.execute(sql`truncate table service_health, meta_connections cascade`);
   await recordServiceHealth("sync-cycle-start", true, "core");
   await recordServiceHealth("sync-cycle", true, "core: running");
 
@@ -188,7 +188,7 @@ test("a restart cannot re-trigger a sweep inside the cooldown, and the clock sur
 });
 
 test("the cooldown lapses once the gap has passed", async () => {
-  await db.execute(sql`truncate table service_health cascade`);
+  await db.execute(sql`truncate table service_health, meta_connections cascade`);
   await recordServiceHealth("sync-cycle-start", true, "core");
   await recordServiceHealth("sync-cycle", true, "core: completed");
   await db

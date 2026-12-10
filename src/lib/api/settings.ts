@@ -1,24 +1,38 @@
 import { createServerFn } from "@tanstack/react-start";
 import {
   fetchSettings,
-  runTestConnection,
-  saveCredentialsFormData,
   saveNotionForm,
   runNotionSync,
   saveChatForm,
   saveTelegramForm,
   verifyTelegramChat,
-  type CredsForm,
 } from "@/server/fns/settings";
+import {
+  deleteMetaConnectionById,
+  fetchMetaConnections,
+  saveMetaConnectionForm,
+  testMetaConnectionById,
+} from "@/server/fns/meta-connections";
+import type { ConnectionInput } from "@/lib/meta-connections";
 import { resetAndResync as resetAndResyncImpl, triggerSync } from "@/server/fns/reset";
 
 export const getSettings = createServerFn({ method: "GET" }).handler(() => fetchSettings());
 
-export const saveCredentialsForm = createServerFn({ method: "POST" })
-  .inputValidator((d: CredsForm) => d)
-  .handler(({ data }) => saveCredentialsFormData(data));
+export const listMetaConnections = createServerFn({ method: "GET" }).handler(() =>
+  fetchMetaConnections(),
+);
 
-export const testConnection = createServerFn({ method: "POST" }).handler(() => runTestConnection());
+export const saveMetaConnection = createServerFn({ method: "POST" })
+  .inputValidator((d: ConnectionInput) => d)
+  .handler(({ data }) => saveMetaConnectionForm(data));
+
+export const deleteMetaConnection = createServerFn({ method: "POST" })
+  .inputValidator((d: { id: string }) => d)
+  .handler(({ data }) => deleteMetaConnectionById(data));
+
+export const testMetaConnection = createServerFn({ method: "POST" })
+  .inputValidator((d: { id: string }) => d)
+  .handler(({ data }) => testMetaConnectionById(data));
 
 /** Wipes all synced data (keeps credentials) and starts a full backfill resync. */
 export const resetAndResync = createServerFn({ method: "POST" }).handler(() =>

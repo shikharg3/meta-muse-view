@@ -149,7 +149,7 @@ export function TopBar({
   isAdmin = false,
 }: {
   business: {
-    businessId: string;
+    businesses: { label: string; bmId: string }[];
     accountCount: number;
     lastSyncAt: string | null;
     syncRunning: boolean;

@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { db } from "@/db/client";
+import { db, schema } from "@/db/client";
 import { runCycle, isCycleRunning } from "@/sync/cycle";
 import { requireAdmin, audit } from "./auth";
 
@@ -13,13 +13,14 @@ const IMPORTED_CHILD_TABLES = [
 ] as const;
 
 /**
- * Wipe every synced artifact (structure, insights, sync/token state) while keeping stored
- * credentials. sync_state removal puts every account at the front of the next refresh. Note that
- * `sync_checkpoints` is NOT cleared, so the backfill still considers history done: after a reset
- * only the trailing refresh window (28 days) comes back.
+ * Wipe every synced artifact (structure, insights, sync state, each connection's token health)
+ * while keeping the connections themselves. sync_state removal puts every account at the front of
+ * the next refresh; the cleared tier puts every app back on conservative pacing until the cycle
+ * re-observes it. Note that `sync_checkpoints` is NOT cleared, so the backfill still considers
+ * history done: after a reset only the trailing refresh window (28 days) comes back.
  *
  * CSV-imported accounts (an upload in `import_batches`) survive: they live in the same tables, but
- * the resync cannot restore them — the token cannot read those accounts at all. Their rows are
+ * the resync cannot restore them — no token can read those accounts at all. Their rows are
  * stashed in transaction-scoped temp tables, the truncate runs unchanged, and they are put back, all
  * in one transaction so a failure part-way never loses them. `import_batches` is not truncated.
  */
@@ -41,13 +42,22 @@ export async function wipeSyncedData(): Promise<void> {
       truncate table
         accounts, campaigns, ad_sets, ads, ad_creatives,
         insights_daily, insights_breakdown_daily,
-        sync_state, token_health
+        sync_state
     `);
     for (const table of ["accounts", ...IMPORTED_CHILD_TABLES]) {
       await tx.execute(
         sql`insert into ${sql.identifier(table)} select * from ${sql.identifier(`keep_${table}`)}`,
       );
     }
+    await tx.update(schema.metaConnections).set({
+      checkedAt: null,
+      isValid: null,
+      scopes: null,
+      note: null,
+      tier: null,
+      syncedAt: null,
+      syncError: null,
+    });
   });
 }
 

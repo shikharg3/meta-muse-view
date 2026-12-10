@@ -1,23 +1,28 @@
 import { createFileRoute, useRouter, redirect } from "@tanstack/react-router";
+import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { PageHeader } from "@/components/dashboard/PageHeader";
 import { MediaBuyerPanel } from "@/components/settings/MediaBuyerPanel";
 import {
+  deleteMetaConnection,
   getSettings,
+  listMetaConnections,
   resetAndResync,
   saveChatSettings,
-  saveCredentialsForm,
+  saveMetaConnection,
   saveNotionSettings,
   saveTelegramSettings,
   syncNotionNow,
   syncNow,
-  testConnection,
+  testMetaConnection,
   verifyTelegram,
 } from "@/lib/api/settings";
 import { getCurrentUser } from "@/lib/api/auth";
 import { isAdmin } from "@/lib/auth/roles";
 import { sendTestAlert } from "@/lib/api/alerts";
 import { CHAT_MODELS, CHAT_EFFORTS } from "@/lib/chat-options";
+import { fmtRelTime } from "@/lib/format";
+import type { ConnectionInput, MetaConnectionView } from "@/lib/meta-connections";
 import {
   Activity,
   AlertTriangle,
@@ -25,6 +30,7 @@ import {
   CheckCircle2,
   Database,
   KeyRound,
+  Plus,
   RefreshCw,
   Send,
   Trash2,
@@ -36,7 +42,8 @@ export const Route = createFileRoute("/settings")({
   loader: async () => {
     const me = await getCurrentUser();
     if (!isAdmin(me?.role)) throw redirect({ to: "/" });
-    return await getSettings();
+    const [settings, connections] = await Promise.all([getSettings(), listMetaConnections()]);
+    return { ...settings, connections };
   },
   component: Settings,
 });
@@ -44,15 +51,6 @@ export const Route = createFileRoute("/settings")({
 function Settings() {
   const s = Route.useLoaderData();
   const router = useRouter();
-  const [form, setForm] = useState({
-    appId: s.appId,
-    appSecret: "",
-    token: "",
-    businessId: s.businessId,
-    accountIds: s.accountIds.join(", "),
-  });
-  const [saving, setSaving] = useState(false);
-  const [testResult, setTestResult] = useState<string | null>(null);
   const [resetMsg, setResetMsg] = useState<string | null>(null);
   const [resetting, setResetting] = useState(false);
   const [notion, setNotion] = useState({ token: "", board: s.notion.dbId });
@@ -71,27 +69,10 @@ function Settings() {
     return () => clearInterval(t);
   }, [s.syncRunning, router]);
 
-  const onSave = async () => {
-    setSaving(true);
-    await saveCredentialsForm({ data: form });
-    setSaving(false);
-    setForm((f) => ({ ...f, appSecret: "", token: "" }));
-    await router.invalidate();
-  };
-  const onTest = async () => {
-    setTestResult("Testing…");
-    const r = await testConnection();
-    setTestResult(
-      r.isValid
-        ? `Valid · scopes: ${r.scopes.join(", ") || "none"}`
-        : `Invalid: ${r.error ?? "token rejected"}`,
-    );
-    await router.invalidate();
-  };
   const onReset = async () => {
     if (
       !window.confirm(
-        "Delete ALL synced data (accounts, campaigns, stats) and re-download everything with the current credentials?",
+        "Delete ALL synced data (accounts, campaigns, stats) and re-download everything with the current Meta connections?",
       )
     )
       return;
@@ -182,7 +163,7 @@ function Settings() {
 
   return (
     <div className="p-6 md:p-8 space-y-6 max-w-3xl">
-      <PageHeader title="Settings" description="Meta Marketing API credentials and sync status." />
+      <PageHeader title="Settings" description="Meta connections, integrations and sync status." />
 
       <section className="rounded-xl border border-border bg-card p-6 space-y-4">
         <div className="flex items-center gap-3">
@@ -233,73 +214,7 @@ function Settings() {
         </div>
       </section>
 
-      <section className="rounded-xl border border-border bg-card p-6 space-y-4">
-        <div className="flex items-center gap-3">
-          <div className="size-9 rounded-md bg-primary/10 grid place-items-center">
-            <KeyRound className="size-4 text-primary" />
-          </div>
-          <h3 className="text-sm font-semibold flex-1">System User Credentials</h3>
-          {s.token && (
-            <span
-              className={`inline-flex items-center gap-1 text-xs font-medium ${s.token.isValid ? "text-success" : "text-destructive"}`}
-            >
-              {s.token.isValid ? (
-                <CheckCircle2 className="size-3.5" />
-              ) : (
-                <XCircle className="size-3.5" />
-              )}
-              {s.token.isValid ? "Connected" : "Invalid"}
-            </span>
-          )}
-        </div>
-        <div className="grid grid-cols-2 gap-4">
-          <Input
-            label="App ID"
-            value={form.appId}
-            onChange={(v) => setForm({ ...form, appId: v })}
-          />
-          <Input
-            label="Business Manager ID"
-            value={form.businessId}
-            onChange={(v) => setForm({ ...form, businessId: v })}
-          />
-          <Input
-            label={`App Secret ${s.hasSecret ? "(set — leave blank to keep)" : ""}`}
-            type="password"
-            value={form.appSecret}
-            onChange={(v) => setForm({ ...form, appSecret: v })}
-          />
-          <Input
-            label={`System User Token ${s.hasToken ? "(set — leave blank to keep)" : ""}`}
-            type="password"
-            value={form.token}
-            onChange={(v) => setForm({ ...form, token: v })}
-          />
-          <div className="col-span-2">
-            <Input
-              label="Ad account IDs (comma-separated; blank = all owned)"
-              value={form.accountIds}
-              onChange={(v) => setForm({ ...form, accountIds: v })}
-            />
-          </div>
-        </div>
-        <div className="flex items-center gap-3 pt-1">
-          <button
-            onClick={onSave}
-            disabled={saving}
-            className="h-9 px-4 rounded-md bg-primary text-primary-foreground text-xs font-medium disabled:opacity-50"
-          >
-            {saving ? "Saving…" : "Save credentials"}
-          </button>
-          <button
-            onClick={onTest}
-            className="h-9 px-4 rounded-md border border-border text-xs font-medium"
-          >
-            Test connection
-          </button>
-          {testResult && <span className="text-xs text-muted-foreground">{testResult}</span>}
-        </div>
-      </section>
+      <MetaConnections connections={s.connections} />
 
       <section className="rounded-xl border border-border bg-card p-6 space-y-4">
         <div className="flex items-center gap-3">
@@ -317,7 +232,7 @@ function Settings() {
           <Field label="Accounts tracked" value={s.sync ? String(s.sync.accounts) : "—"} />
           <Field label="Last insights sync" value={s.sync?.lastInsightsSync ?? "never"} />
           <Field label="Accounts in error" value={s.sync ? String(s.sync.errors) : "—"} />
-          <Field label="API version" value={s.apiVersion} />
+          <Field label="Meta connections" value={String(s.connections.length)} />
         </div>
         <div className="flex items-center gap-3 pt-1">
           <button
@@ -542,11 +457,13 @@ function Input({
   value,
   onChange,
   type = "text",
+  placeholder,
 }: {
   label: string;
   value: string;
   onChange: (v: string) => void;
   type?: string;
+  placeholder?: string;
 }) {
   return (
     <label className="block">
@@ -556,6 +473,7 @@ function Input({
       <input
         type={type}
         value={value}
+        placeholder={placeholder}
         onChange={(e) => onChange(e.target.value)}
         className="mt-1 w-full h-9 rounded-md border border-border bg-background px-3 text-xs font-mono"
       />
@@ -600,5 +518,309 @@ function Field({ label, value }: { label: string; value: string }) {
       </div>
       <div className="font-mono mt-1 truncate">{value}</div>
     </div>
+  );
+}
+
+/** The add/edit form. Secrets are write-only: blank on an edit keeps the stored value. */
+type ConnectionForm = ConnectionInput & { appSecret: string; token: string; apiVersion: string };
+
+const NEW_CONNECTION: ConnectionForm = {
+  label: "",
+  bmId: "",
+  appId: "",
+  appSecret: "",
+  token: "",
+  apiVersion: "",
+  accountIds: "",
+  enabled: true,
+};
+
+/** Every Business Manager is its own Meta connection — own app, secret and system-user token — so
+ *  one BM's dead token stops only that BM's accounts. */
+function MetaConnections({ connections }: { connections: MetaConnectionView[] }) {
+  const router = useRouter();
+  const queryClient = useQueryClient();
+  const [form, setForm] = useState<ConnectionForm | null>(null);
+  const [formMsg, setFormMsg] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [rowMsg, setRowMsg] = useState<Record<string, string>>({});
+
+  // Saves and tests change each connection's health, which the sidebar badge polls separately.
+  const refresh = async () => {
+    await router.invalidate();
+    await queryClient.invalidateQueries({ queryKey: ["meta-health"] });
+  };
+  const say = (id: string, msg: string) => setRowMsg((m) => ({ ...m, [id]: msg }));
+
+  const onEdit = (c: MetaConnectionView) => {
+    setFormMsg(null);
+    setForm({
+      id: c.id,
+      label: c.label,
+      bmId: c.bmId,
+      appId: c.appId,
+      appSecret: "",
+      token: "",
+      apiVersion: c.apiVersion,
+      accountIds: c.accountIds.join(", "),
+      enabled: c.enabled,
+    });
+  };
+  const onSave = async () => {
+    if (!form) return;
+    setSaving(true);
+    setFormMsg(null);
+    try {
+      const r = await saveMetaConnection({
+        data: {
+          ...form,
+          appSecret: form.appSecret || undefined,
+          token: form.token || undefined,
+          apiVersion: form.apiVersion || undefined,
+        },
+      });
+      if (!r.ok) {
+        setFormMsg(r.error);
+        return;
+      }
+      setForm(null);
+      await refresh();
+    } catch (e) {
+      setFormMsg(`Save failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+  const onTest = async (c: MetaConnectionView) => {
+    say(c.id, "Testing…");
+    try {
+      const r = await testMetaConnection({ data: { id: c.id } });
+      say(
+        c.id,
+        r.ok
+          ? `Valid · ${r.accountsVisible} ad account${r.accountsVisible === 1 ? "" : "s"} visible · ${r.scopes.join(", ") || "no scopes"}`
+          : r.error,
+      );
+    } catch (e) {
+      say(c.id, `Test failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    await refresh();
+  };
+  const onToggle = async (c: MetaConnectionView) => {
+    say(c.id, c.enabled ? "Pausing…" : "Resuming…");
+    const r = await saveMetaConnection({
+      data: {
+        id: c.id,
+        label: c.label,
+        bmId: c.bmId,
+        appId: c.appId,
+        apiVersion: c.apiVersion,
+        accountIds: c.accountIds.join(", "),
+        enabled: !c.enabled,
+      },
+    });
+    say(c.id, r.ok ? (c.enabled ? "Paused." : "Resumed.") : r.error);
+    await refresh();
+  };
+  const onRemove = async (c: MetaConnectionView) => {
+    if (
+      !window.confirm(
+        `Remove the Meta connection "${c.label}" (BM ${c.bmId})?\n\nIts ${c.accounts} ad account${c.accounts === 1 ? "" : "s"} keep all their history but stop refreshing until another connection's token can read them.`,
+      )
+    )
+      return;
+    const r = await deleteMetaConnection({ data: { id: c.id } });
+    if (!r.ok) {
+      say(c.id, r.error);
+      return;
+    }
+    if (form?.id === c.id) setForm(null);
+    await refresh();
+  };
+
+  const editing = connections.find((c) => c.id === form?.id);
+  const kept = editing ? " · already set — blank keeps it" : "";
+
+  return (
+    <section className="rounded-xl border border-border bg-card p-6 space-y-4">
+      <div className="flex items-center gap-3">
+        <div className="size-9 rounded-md bg-primary/10 grid place-items-center">
+          <KeyRound className="size-4 text-primary" />
+        </div>
+        <h3 className="text-sm font-semibold flex-1">Meta connections</h3>
+        {!form && (
+          <button
+            onClick={() => {
+              setFormMsg(null);
+              setForm(NEW_CONNECTION);
+            }}
+            className="h-8 px-3 rounded-md border border-border text-xs font-medium inline-flex items-center gap-1.5"
+          >
+            <Plus className="size-3.5" /> Add Business Manager
+          </button>
+        )}
+      </div>
+      <p className="text-xs text-muted-foreground">
+        One connection per Business Manager. Each BM needs its own system user and its own Meta app;
+        assign the BM's ad accounts to that system user. A failing connection stops only its own
+        accounts — the others keep refreshing.
+      </p>
+
+      {connections.length === 0 ? (
+        <p className="text-xs text-destructive">
+          No Meta connection configured — add one to start syncing.
+        </p>
+      ) : (
+        <div className="rounded-md border border-border divide-y divide-border">
+          {connections.map((c) => (
+            <div key={c.id} className="px-3 py-2.5 space-y-1.5 text-[11px]">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-medium truncate">{c.label}</span>
+                <span
+                  className={`shrink-0 rounded px-1.5 py-0.5 font-medium ${c.enabled ? "bg-success/10 text-success" : "bg-muted text-muted-foreground"}`}
+                >
+                  {c.enabled ? "enabled" : "paused"}
+                </span>
+                <span className="ml-auto shrink-0 text-muted-foreground">
+                  {c.accounts} account{c.accounts === 1 ? "" : "s"}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-muted-foreground">
+                <span className="font-mono">BM {c.bmId}</span>
+                <span className="font-mono">App {c.appId}</span>
+                <span
+                  className={`inline-flex items-center gap-1 font-medium ${c.tokenValid === true ? "text-success" : c.tokenValid === false ? "text-destructive" : ""}`}
+                  title={c.note ?? undefined}
+                >
+                  {c.tokenValid === true ? (
+                    <CheckCircle2 className="size-3" />
+                  ) : c.tokenValid === false ? (
+                    <XCircle className="size-3" />
+                  ) : null}
+                  {c.tokenValid === true
+                    ? "Valid"
+                    : c.tokenValid === false
+                      ? "Invalid"
+                      : "Never checked"}
+                  {c.checkedAt && (
+                    <span className="font-normal text-muted-foreground">
+                      · {fmtRelTime(c.checkedAt)}
+                    </span>
+                  )}
+                </span>
+                <span className={c.tier === "development" ? "text-amber-500" : ""}>
+                  {c.tier === "standard"
+                    ? "Standard access"
+                    : c.tier === "development"
+                      ? "Dev tier"
+                      : "Tier unknown"}
+                </span>
+                {c.syncError ? (
+                  <span className="text-destructive truncate" title={c.syncError}>
+                    Last pass stopped: {c.syncError}
+                  </span>
+                ) : (
+                  <span>Last pass {c.lastSyncAt ? fmtRelTime(c.lastSyncAt) : "never"}</span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <button
+                  onClick={() => onEdit(c)}
+                  className="h-7 px-2.5 rounded-md border border-border text-[11px] font-medium"
+                >
+                  Edit
+                </button>
+                <button
+                  onClick={() => void onTest(c)}
+                  className="h-7 px-2.5 rounded-md border border-border text-[11px] font-medium"
+                >
+                  Test
+                </button>
+                <button
+                  onClick={() => void onToggle(c)}
+                  className="h-7 px-2.5 rounded-md border border-border text-[11px] font-medium"
+                >
+                  {c.enabled ? "Pause" : "Resume"}
+                </button>
+                <button
+                  onClick={() => void onRemove(c)}
+                  className="h-7 px-2.5 rounded-md border border-destructive/40 text-destructive text-[11px] font-medium"
+                >
+                  Remove
+                </button>
+                {rowMsg[c.id] && <span className="text-muted-foreground">{rowMsg[c.id]}</span>}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {form && (
+        <div className="rounded-md border border-border p-4 space-y-4">
+          <div className="text-xs font-semibold">
+            {editing ? `Edit ${editing.label}` : "Add Business Manager"}
+          </div>
+          <div className="grid grid-cols-2 gap-4">
+            <Input
+              label="Name"
+              value={form.label}
+              onChange={(v) => setForm({ ...form, label: v })}
+            />
+            <Input
+              label="Business Manager ID"
+              value={form.bmId}
+              onChange={(v) => setForm({ ...form, bmId: v })}
+            />
+            <Input
+              label="App ID"
+              value={form.appId}
+              onChange={(v) => setForm({ ...form, appId: v })}
+            />
+            <Input
+              label={`App secret${kept}`}
+              type="password"
+              value={form.appSecret}
+              onChange={(v) => setForm({ ...form, appSecret: v })}
+            />
+            <Input
+              label={`System-user token${kept}`}
+              type="password"
+              value={form.token}
+              onChange={(v) => setForm({ ...form, token: v })}
+            />
+            <Input
+              label="API version"
+              value={form.apiVersion}
+              placeholder="v25.0"
+              onChange={(v) => setForm({ ...form, apiVersion: v })}
+            />
+            <div className="col-span-2">
+              <Input
+                label="Ad account IDs (optional allowlist, comma-separated; blank = all assigned)"
+                value={form.accountIds}
+                onChange={(v) => setForm({ ...form, accountIds: v })}
+              />
+            </div>
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              onClick={() => void onSave()}
+              disabled={saving}
+              className="h-9 px-4 rounded-md bg-primary text-primary-foreground text-xs font-medium disabled:opacity-50"
+            >
+              {saving ? "Saving…" : editing ? "Save changes" : "Add connection"}
+            </button>
+            <button
+              onClick={() => setForm(null)}
+              disabled={saving}
+              className="h-9 px-4 rounded-md border border-border text-xs font-medium disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            {formMsg && <span className="text-xs text-destructive">{formMsg}</span>}
+          </div>
+        </div>
+      )}
+    </section>
   );
 }

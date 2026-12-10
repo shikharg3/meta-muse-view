@@ -1,4 +1,4 @@
-import { and, eq, gte, inArray, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, sql, type SQL } from "drizzle-orm";
 import { db, schema } from "@/db/client";
 import { getReportChatCredentials, getTelegramCredentials } from "@/lib/credentials";
 import { accountStatus } from "@/server/agg";
@@ -27,6 +27,15 @@ interface DropRow {
   day: string;
 }
 
+/** `AND <column> NOT IN (…)`, or nothing for an empty list — `NOT IN ()` is a syntax error. */
+function excluding(column: SQL, ids: string[] = []): SQL {
+  if (!ids.length) return sql``;
+  return sql`AND ${column} NOT IN (${sql.join(
+    ids.map((id) => sql`${id}`),
+    sql`, `,
+  )})`;
+}
+
 /**
  * Detect accounts whose spend on the latest COMPLETE day (today is excluded — it's partial until
  * the day finishes + syncs, which otherwise flags every active account) collapsed >= ALERT_DROP_PCT
@@ -37,8 +46,12 @@ interface DropRow {
  * CSV-imported accounts (those with an upload in import_batches) are excluded throughout, including
  * from the as-of day: an import lands on its own schedule, so a lagging (or ahead-of-sync) file is
  * not a ban signal and must not move the reference day the synced accounts are judged on.
+ *
+ * `skip` names accounts whose data this cycle did NOT refresh (their connection's token is dead or
+ * its pass stopped early). Their latest day is simply missing, which reads exactly like a collapse
+ * to zero — so judging them would page "possible ban" for a sync problem.
  */
-export async function detectSpendDropAlerts(): Promise<number> {
+export async function detectSpendDropAlerts(opts: { skip?: string[] } = {}): Promise<number> {
   const keep = 1 - ALERT_DROP_PCT;
   const result = await db.execute(sql`
     WITH imported AS (
@@ -65,6 +78,7 @@ export async function detectSpendDropAlerts(): Promise<number> {
     WHERE b.avg_daily >= ${ALERT_MIN_BASELINE}
       AND b.entity_id NOT IN (SELECT id FROM imported)
       AND coalesce(r.latest, 0) <= ${keep} * b.avg_daily
+      ${excluding(sql`b.entity_id`, opts.skip)}
       AND NOT EXISTS (
         SELECT 1 FROM alerts al
         WHERE al.account_id = b.entity_id AND al.type = 'spend_drop'
@@ -275,10 +289,11 @@ interface RawAccountAlertRow {
  * `silent` records a kind's current state without notifying. Used once on rollout: the book of
  * business already contains 74 disabled and 10 nearly-drained accounts, and delivering that history
  * as ~84 Telegram messages would teach everyone to mute the channel on day one. Returns the count of
- * new alerts per kind.
+ * new alerts per kind. `skip`: as for `detectSpendDropAlerts` — unrefreshed accounts would read as
+ * "no spend yesterday".
  */
 export async function detectAccountAlerts(
-  opts: { silent?: AccountAlertKind[] } = {},
+  opts: { silent?: AccountAlertKind[]; skip?: string[] } = {},
 ): Promise<Record<AccountAlertKind, number>> {
   const yesterday = addDays(new Date().toISOString().slice(0, 10), -1);
   // Both dates are computed here and passed as explicit ::date values. `CURRENT_DATE - $n` leaves the
@@ -312,6 +327,7 @@ export async function detectAccountAlerts(
     LEFT JOIN s7 ON s7.entity_id = a.id
     LEFT JOIN sy ON sy.entity_id = a.id
     WHERE a.id NOT IN (SELECT account_id FROM import_batches)
+      ${excluding(sql`a.id`, opts.skip)}
   `);
   const rows = result as unknown as RawAccountAlertRow[];
 

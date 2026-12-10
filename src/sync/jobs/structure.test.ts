@@ -39,7 +39,7 @@ test("syncs campaigns/adsets/ads and is idempotent", async () => {
   expect(await db.select().from(schema.adCreatives)).toHaveLength(0);
 }, 30000);
 
-test("syncAccounts upserts the accounts table and returns ids", async () => {
+test("syncAccounts upserts the accounts table and returns each id with its owning BM", async () => {
   const client: Partial<InsightsClient> = {
     getAccounts: async () => [
       {
@@ -56,8 +56,8 @@ test("syncAccounts upserts the accounts table and returns ids", async () => {
       },
     ],
   };
-  const ids = await syncAccounts(client as InsightsClient, "biz_1");
-  expect(ids).toEqual(["act_1"]);
+  const seen = await syncAccounts(client as InsightsClient);
+  expect(seen).toEqual([{ id: "act_1", businessId: "b1" }]);
   const rows = await db.select().from(schema.accounts);
   expect(rows).toHaveLength(1);
   expect(rows[0].id).toBe("act_1");

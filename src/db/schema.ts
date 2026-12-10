@@ -29,6 +29,9 @@ export const accounts = pgTable("accounts", {
   disableReason: integer("disable_reason"),
   businessId: text("business_id"),
   businessName: text("business_name"),
+  // The `meta_connections` row whose token reads this account (see `resolveOwners`). No FK, like
+  // the rest of the synced tables: deleting a connection nulls it explicitly instead.
+  connectionId: text("connection_id"),
   createdTime: timestamp("created_time", { withTimezone: true }),
   raw: jsonb("raw"),
   // Who maintains this account's rows. 'meta' for every account, CSV-imported ones included: an
@@ -256,13 +259,81 @@ export const syncExclusions = pgTable("sync_exclusions", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
-export const tokenHealth = pgTable("token_health", {
-  id: text("id").primaryKey().default("singleton"),
+/**
+ * One row per Business Manager the sync reads: that BM's system-user token, minted against that BM's
+ * own Meta app. Replaces the Meta half of the `meta_credentials` singleton and the `token_health`
+ * singleton.
+ *
+ * WHY one token per BM rather than one hub token every BM shares its accounts into: risk isolation.
+ * Partner-sharing every BM into one hub links them all in Meta's graph and makes the hub a single
+ * point of failure — a hub ban stops every account at once. Here a dead BM costs only its own
+ * accounts. `app_id` is unique for the same reason: one app shared across BMs would link them again,
+ * and Meta rate-limits per app, so a shared app would also make the BMs throttle each other.
+ *
+ * The health columns are this connection's, written by the sync cycle and by "Test":
+ *   `checked_at`/`is_valid`/`scopes`/`note` — the last `debug_token` result;
+ *   `tier` — the last `ads_api_access_tier` seen on this app's BUC headers (sizes its pacing);
+ *   `synced_at`/`sync_error` — the last refresh pass over this connection's accounts. `sync_error`
+ *   is null after a pass that finished, the reason after one that stopped early.
+ *
+ * Prod migration — PHASE 1, additive, safe while the old sync still runs (this repo applies DDL by
+ * hand — there is no drizzle migration folder; do NOT `drizzle-kit push` prod before phase 2):
+ *
+ *   CREATE TABLE IF NOT EXISTS meta_connections (
+ *     id text PRIMARY KEY, label text NOT NULL, bm_id text NOT NULL UNIQUE,
+ *     app_id text NOT NULL UNIQUE, app_secret_enc text NOT NULL, token_enc text NOT NULL,
+ *     api_version text NOT NULL DEFAULT 'v25.0', account_ids jsonb NOT NULL DEFAULT '[]'::jsonb,
+ *     enabled boolean NOT NULL DEFAULT true,
+ *     checked_at timestamptz, is_valid boolean, scopes jsonb, note text, tier text,
+ *     synced_at timestamptz, sync_error text,
+ *     created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
+ *   );
+ *   ALTER TABLE accounts ADD COLUMN IF NOT EXISTS connection_id text;
+ *   -- Carry the existing singleton over as the first connection, health and all. The encrypted
+ *   -- values copy verbatim: same APP_ENCRYPTION_KEY. A row with no app secret is skipped — set it
+ *   -- up in Settings instead, since every connection now signs its calls.
+ *   INSERT INTO meta_connections (id, label, bm_id, app_id, app_secret_enc, token_enc, api_version,
+ *                                 account_ids, checked_at, is_valid, scopes, note, tier)
+ *   SELECT 'primary', 'DOT', c.business_id, c.app_id, c.app_secret_enc, c.system_user_token_enc,
+ *          coalesce(c.api_version, 'v25.0'), coalesce(c.account_ids, '[]'::jsonb),
+ *          t.checked_at, t.is_valid, t.scopes, t.note, t.tier
+ *   FROM meta_credentials c LEFT JOIN token_health t ON t.id = 'singleton'
+ *   WHERE c.id = 'singleton' AND c.system_user_token_enc IS NOT NULL
+ *     AND c.app_secret_enc IS NOT NULL AND c.business_id <> '' AND c.app_id <> ''
+ *   ON CONFLICT DO NOTHING;
+ *   -- CSV-imported accounts (an upload in import_batches) stay unassigned: no token can read them.
+ *   UPDATE accounts SET connection_id = 'primary'
+ *   WHERE connection_id IS NULL AND EXISTS (SELECT 1 FROM meta_connections WHERE id = 'primary')
+ *     AND id NOT IN (SELECT account_id FROM import_batches);
+ *
+ * PHASE 2, only once the code reading `meta_connections` is the code deployed (the old sync reads
+ * the columns this drops):
+ *
+ *   ALTER TABLE meta_credentials DROP COLUMN IF EXISTS app_id, DROP COLUMN IF EXISTS app_secret_enc,
+ *     DROP COLUMN IF EXISTS system_user_token_enc, DROP COLUMN IF EXISTS business_id,
+ *     DROP COLUMN IF EXISTS account_ids, DROP COLUMN IF EXISTS api_version;
+ *   DROP TABLE IF EXISTS token_health;
+ */
+export const metaConnections = pgTable("meta_connections", {
+  id: text("id").primaryKey(), // crypto.randomUUID() at the insert site; 'primary' for the migrated row
+  label: text("label").notNull(),
+  bmId: text("bm_id").notNull().unique(),
+  appId: text("app_id").notNull().unique(),
+  appSecretEnc: text("app_secret_enc").notNull(),
+  tokenEnc: text("token_enc").notNull(),
+  apiVersion: text("api_version").notNull().default("v25.0"),
+  // Allowlist within what the token can see; empty = every account assigned to the system user.
+  accountIds: jsonb("account_ids").$type<string[]>().notNull().default([]),
+  enabled: boolean("enabled").notNull().default(true),
   checkedAt: timestamp("checked_at", { withTimezone: true }),
-  isValid: boolean("is_valid").notNull().default(false),
-  scopes: jsonb("scopes"),
+  isValid: boolean("is_valid"),
+  scopes: jsonb("scopes").$type<string[]>(),
   note: text("note"),
   tier: text("tier"), // last observed ads_api_access_tier ("standard_access" | "development_access")
+  syncedAt: timestamp("synced_at", { withTimezone: true }),
+  syncError: text("sync_error"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
 // Per-service background-sync health (e.g. the Notion client-board sync) so a silent failure surfaces
@@ -276,12 +347,6 @@ export const serviceHealth = pgTable("service_health", {
 
 export const metaCredentials = pgTable("meta_credentials", {
   id: text("id").primaryKey().default("singleton"),
-  appId: text("app_id"),
-  appSecretEnc: text("app_secret_enc"),
-  systemUserTokenEnc: text("system_user_token_enc"),
-  businessId: text("business_id"),
-  accountIds: jsonb("account_ids"),
-  apiVersion: text("api_version").default("v25.0"),
   notionTokenEnc: text("notion_token_enc"),
   notionDbId: text("notion_db_id"),
   anthropicTokenEnc: text("anthropic_token_enc"),

@@ -36,7 +36,8 @@ export interface MetaApiEvent {
 }
 
 export interface InsightsClient {
-  getAccounts(businessId: string): Promise<GraphNode[]>;
+  /** Every ad account assigned to the token's system user (`/me/adaccounts`). */
+  getAccounts(): Promise<GraphNode[]>;
   getChildren(
     parentId: string,
     edge: string,

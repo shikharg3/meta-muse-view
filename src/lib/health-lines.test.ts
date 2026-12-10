@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import type { ConnectionHealth } from "@/lib/meta-connections";
 import {
   buildStatusLines,
   MAX_CYCLE_MIN,
@@ -10,11 +11,25 @@ import {
 const NOW = Date.parse("2026-08-31T12:00:00Z");
 const minsAgo = (n: number): string => new Date(NOW - n * 60_000).toISOString();
 
-const healthy: HealthInput = {
+/** A healthy, enabled connection checked 10 minutes ago; override what the case is about. */
+const conn = (over: Partial<ConnectionHealth> = {}): ConnectionHealth => ({
+  id: "c1",
+  label: "DOT Main",
+  bmId: "111",
+  enabled: true,
   tokenValid: true,
   checkedAt: minsAgo(10),
+  scopes: ["ads_read"],
   tier: "standard",
   note: null,
+  lastSyncAt: minsAgo(5),
+  syncError: null,
+  accounts: 12,
+  ...over,
+});
+
+const healthy: HealthInput = {
+  connections: [conn()],
   notion: { ok: true, checkedAt: minsAgo(10), note: null },
   notionBudget: { ok: true, checkedAt: minsAgo(10), note: "51 updated, 39 unchanged" },
   // A core pass finished 10 min ago. Every existing assertion below is about the stamps' own ages,
@@ -156,21 +171,87 @@ test("loading shows a single idle line and never a false green", () => {
   expect(lines[0].tone).toBe("idle");
 });
 
-test("Meta token problems still outrank everything on their own line", () => {
-  const lines = buildStatusLines({ ...healthy, tokenValid: false, note: "blocked" }, NOW);
-  expect(lines[0]).toMatchObject({ tone: "bad", label: "Meta: token invalid" });
-  // …and do not suppress the Notion line beneath them.
+test("all connections valid reads as one OK line", () => {
+  const lines = buildStatusLines(
+    { ...healthy, connections: [conn(), conn({ id: "c2", label: "DOT Two", bmId: "222" })] },
+    NOW,
+  );
+  expect(lines[0]).toMatchObject({ tone: "ok", label: "Meta OK · Standard" });
+  expect(lines[0].title).toContain("2 Meta connections OK");
+});
+
+test("one of two connections failing warns by name and does not call the sync paused", () => {
+  const lines = buildStatusLines(
+    {
+      ...healthy,
+      connections: [
+        conn(),
+        conn({
+          id: "c2",
+          label: "DOT Two",
+          bmId: "222",
+          accounts: 7,
+          tokenValid: false,
+          note: "expired",
+        }),
+      ],
+    },
+    NOW,
+  );
+  expect(lines[0]).toMatchObject({ tone: "warn", label: "Meta: DOT Two failing" });
+  expect(lines[0].title).toContain("7 accounts");
+  expect(lines[0].title).toContain("expired");
+  expect(lines[0].label).not.toContain("paused");
+  // …and do not suppress the Notion line beneath it.
   expect(lines[1].label).toBe("Notion OK");
 });
 
+test("a connection whose last pass stopped counts as failing even with a valid token", () => {
+  const lines = buildStatusLines(
+    {
+      ...healthy,
+      connections: [conn(), conn({ id: "c2", label: "DOT Two", syncError: "rate limited" })],
+    },
+    NOW,
+  );
+  expect(lines[0]).toMatchObject({ tone: "warn", label: "Meta: DOT Two failing" });
+});
+
+test("only when every enabled connection fails is the sync paused", () => {
+  const lines = buildStatusLines(
+    {
+      ...healthy,
+      connections: [
+        conn({ tokenValid: false, note: "blocked" }),
+        conn({ id: "c2", label: "DOT Two", syncError: "permission error" }),
+        // A paused connection is not failing and does not keep the sync "alive" either.
+        conn({ id: "c3", label: "Old BM", enabled: false }),
+      ],
+    },
+    NOW,
+  );
+  expect(lines[0]).toMatchObject({ tone: "bad", label: "Meta: sync paused" });
+  expect(lines[0].title).toContain("DOT Main");
+  expect(lines[0].title).toContain("DOT Two");
+});
+
+test("no connections configured points at Settings", () => {
+  const lines = buildStatusLines({ ...healthy, connections: [] }, NOW);
+  expect(lines[0]).toMatchObject({ tone: "bad", label: "Meta: not configured" });
+  expect(lines[0].title).toBe("No Meta connection configured — add one in Settings.");
+});
+
 test("a never-verified token reads as unknown rather than invalid", () => {
-  const lines = buildStatusLines({ ...healthy, tokenValid: null, checkedAt: null }, NOW);
+  const lines = buildStatusLines(
+    { ...healthy, connections: [conn({ tokenValid: null, checkedAt: null })] },
+    NOW,
+  );
   expect(lines[0]).toMatchObject({ tone: "idle", label: "Meta: not checked" });
 });
 
 test("a valid but long-unverified token warns that the worker may be down", () => {
   const lines = buildStatusLines(
-    { ...healthy, ...workerDown, checkedAt: minsAgo(STALE_AFTER_MIN * 3) },
+    { ...healthy, ...workerDown, connections: [conn({ checkedAt: minsAgo(STALE_AFTER_MIN * 3) })] },
     NOW,
   );
   expect(lines[0]).toMatchObject({ tone: "warn", label: "Meta: sync stale" });
@@ -189,7 +270,7 @@ test("a full pass in flight does not make its own start stamps look stale", () =
   const lines = buildStatusLines(
     {
       ...healthy,
-      checkedAt: minsAgo(285),
+      connections: [conn({ checkedAt: minsAgo(285) })],
       notion: { ok: true, checkedAt: minsAgo(285), note: null },
       notionBudget: { ok: true, checkedAt: minsAgo(30), note: "21 updated" },
       syncCycle: { ok: true, checkedAt: minsAgo(285), note: "full: running" },
@@ -205,8 +286,7 @@ test("the production case: 301-minute stamps, full pass finished 16 minutes ago"
   const lines = buildStatusLines(
     {
       ...healthy,
-      tier: "development",
-      checkedAt: minsAgo(301),
+      connections: [conn({ tier: "development", checkedAt: minsAgo(301) })],
       notion: { ok: true, checkedAt: minsAgo(301), note: null },
       notionBudget: { ok: true, checkedAt: minsAgo(16), note: "21 updated, 50 unchanged" },
       syncCycle: { ok: true, checkedAt: minsAgo(16), note: "full: completed" },
@@ -224,7 +304,7 @@ test("a pass that claims to be running for ever is the alarm, not an excuse", ()
     buildStatusLines(
       {
         ...healthy,
-        checkedAt: minsAgo(age),
+        connections: [conn({ checkedAt: minsAgo(age) })],
         notion: { ok: true, checkedAt: minsAgo(age), note: null },
         syncCycle: { ok: true, checkedAt: minsAgo(age), note: "full: running" },
       },
@@ -239,7 +319,7 @@ test("a failed cycle never excuses a stale stamp", () => {
   const lines = buildStatusLines(
     {
       ...healthy,
-      checkedAt: minsAgo(300),
+      connections: [conn({ checkedAt: minsAgo(300) })],
       notion: { ok: true, checkedAt: minsAgo(300), note: null },
       syncCycle: { ok: false, checkedAt: minsAgo(5), note: "Meta token invalid/expired" },
     },

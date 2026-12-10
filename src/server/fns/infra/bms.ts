@@ -10,6 +10,7 @@ import {
   parseProfileStatuses,
   type ProfileStatus,
 } from "@/lib/infra-status";
+import { connectionHealthForBm, type ConnectionHealth } from "@/lib/meta-connections";
 import { audit, requireAdmin } from "../auth";
 import { logInfraEvent } from "./events";
 
@@ -77,6 +78,9 @@ export interface BmDetail {
   profiles: { id: string; name: string; statuses: ProfileStatus[]; usable: boolean }[];
   adAccounts: { id: string; label: string | null }[];
   history: BmHistoryEntry[];
+  /** The Meta connection syncing this BM, matched on the Meta BM id; null = nothing syncs it. Read
+   *  only — the registry stays operator-owned, so this is joined at read time, never written. */
+  syncConnection: ConnectionHealth | null;
 }
 
 export async function fetchBmDetail(id: string): Promise<BmDetail | null> {
@@ -87,7 +91,7 @@ export async function fetchBmDetail(id: string): Promise<BmDetail | null> {
     .where(eq(schema.infraBusinessManagers.id, id));
   if (!row) return null;
 
-  const [profileRows, accountRows, historyRows] = await Promise.all([
+  const [profileRows, accountRows, historyRows, syncConnection] = await Promise.all([
     db
       .select({
         id: schema.infraProfiles.id,
@@ -113,6 +117,7 @@ export async function fetchBmDetail(id: string): Promise<BmDetail | null> {
       )
       .orderBy(desc(schema.infraStatusEvents.at))
       .limit(100),
+    connectionHealthForBm(row.bmId),
   ]);
 
   return {
@@ -141,6 +146,7 @@ export async function fetchBmDetail(id: string): Promise<BmDetail | null> {
       actorEmail: h.actorEmail,
       at: h.at.toISOString(),
     })),
+    syncConnection,
   };
 }
 

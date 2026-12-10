@@ -178,6 +178,18 @@ test("does not re-alert an account already flagged within the last 7 days", asyn
   expect(await detectSpendDropAlerts()).toBe(0); // suppressed on the immediate re-run
 }, 20000);
 
+test("an account this cycle did not refresh is not judged — its missing day is a sync gap, not a ban", async () => {
+  // Both stop on the latest complete day; only act_live was actually refreshed this cycle.
+  for (const id of ["act_live", "act_stale"]) {
+    await acct(id, id);
+    for (let o = -8; o <= -2; o++) await spend(id, o, 500);
+  }
+  await spend("act_live", -1, 0);
+  expect(await detectSpendDropAlerts({ skip: ["act_stale"] })).toBe(1);
+  const flagged = (await db.select().from(schema.alerts)).map((r) => r.accountId);
+  expect(flagged).toEqual(["act_live"]);
+}, 60000);
+
 const YDAY = "2026-08-05";
 const row = (over: Partial<AccountAlertRow> = {}): AccountAlertRow => ({
   id: "act_1",

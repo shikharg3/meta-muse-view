@@ -1,9 +1,11 @@
 import {
   buildStatusLines,
+  isFailing,
   STALE_AFTER_MIN,
   WRITE_BACK_STALE_AFTER_MIN,
   type HealthSource,
 } from "@/lib/health-lines";
+import type { ConnectionHealth } from "@/lib/meta-connections";
 import { fetchMetaHealth } from "@/server/fns/health";
 import { fetchSyncStatus, type DatasetProgress, type SyncStatusView } from "@/server/fns/status";
 import type { AgentTool } from "./kit";
@@ -32,6 +34,29 @@ const service = (s: HealthSource | null, now: number): Record<string, unknown> =
         ...(s.note ? { note: s.note } : {}),
       };
 
+/** One Meta connection (Business Manager) as the model needs it: who, token verdict, tier, last pass. */
+const connection = (c: ConnectionHealth, now: number): Record<string, unknown> => ({
+  label: c.label,
+  bmId: c.bmId,
+  enabled: c.enabled,
+  failing: isFailing(c),
+  accounts: c.accounts,
+  token: {
+    valid: c.tokenValid,
+    checkedAt: c.checkedAt,
+    ...(ageMinutes(c.checkedAt, now) === null
+      ? {}
+      : { minutesSinceCheck: ageMinutes(c.checkedAt, now) }),
+    tier: c.tier,
+    ...(c.note ? { note: c.note } : {}),
+  },
+  lastSyncAt: c.lastSyncAt,
+  ...(ageMinutes(c.lastSyncAt, now) === null
+    ? {}
+    : { minutesSinceSync: ageMinutes(c.lastSyncAt, now) }),
+  ...(c.syncError ? { syncError: c.syncError } : {}),
+});
+
 const progress = (p: DatasetProgress): Record<string, unknown> => ({
   pctComplete: Math.round(p.pctComplete),
   remainingChunks: p.remainingChunks,
@@ -47,9 +72,9 @@ export const getDataFreshness: AgentTool = {
       "IS THE DATA CURRENT? Call this BEFORE making any claim about how up to date the numbers are — never assert 'as of today' or 'the latest data' from a hunch, and call it whenever a figure looks wrong, whenever a client's spend has apparently gone to zero, or whenever the user asks why something looks stale. " +
       "Returns: `verdict` (a one-line plain-English judgement — relay it verbatim when the answer is anything other than fresh), `statusLines` (the same tone/status/detail lines the app's own sidebar health badge shows, so what you say matches what the user can see on screen), " +
       "`lastRefreshAt` + `minutesSinceLastRefresh` (the most recent SUCCESSFUL insights refresh across all accounts — the real 'data as of' timestamp), " +
-      "`token` (Meta system-user token `valid` / `checkedAt` / `tier` — 'standard' or 'development' access, which sets our rate limits — plus the last error `note`; valid=null means it has never been verified, which is 'unknown', not 'broken'), " +
+      "`connections` — one per Meta connection, i.e. per Business Manager, each with its OWN app and system-user token: `label`, `bmId`, `enabled` (false = paused by an admin, not broken), `failing` (enabled and either the token is invalid or its last refresh pass stopped early with `syncError`), `accounts` (ad accounts it reads), `token` (`valid` / `checkedAt` / `tier` — 'standard' or 'development' access, which sets that app's rate limits — plus the last error `note`; valid=null means never verified, which is 'unknown', not 'broken') and `lastSyncAt`. A failing connection stops ONLY its own accounts; the others keep refreshing — name the failing Business Manager and how many accounts it covers rather than saying the whole sync is down, unless every enabled connection is failing. " +
       "`notion` (the read that pulls the client→ad-account mapping and contract budgets off the Notion board) and `notionBudget` (the INDEPENDENT write-back that maintains the 🤖 daily-budget columns on that board — it can be broken for days while the read stays green, so report the two separately). " +
-      `Freshness rules: the token check and the Notion read run every cycle (hourly), so anything older than ${STALE_AFTER_MIN} minutes means the sync worker is probably down; the write-back runs once per calendar day, so it is only stale past ${WRITE_BACK_STALE_AFTER_MIN / 60} hours. ` +
+      `Freshness rules: the token checks and the Notion read run every cycle (hourly), so anything older than ${STALE_AFTER_MIN} minutes means the sync worker is probably down; the write-back runs once per calendar day, so it is only stale past ${WRITE_BACK_STALE_AFTER_MIN / 60} hours. ` +
       "Any approved user can call this. It says nothing about backfill depth, rate-limit pressure or per-account sync errors — that is get_sync_status (admin only).",
     input_schema: { type: "object", properties: {} },
   },
@@ -57,17 +82,28 @@ export const getDataFreshness: AgentTool = {
     const now = Date.now();
     const h = await fetchMetaHealth();
     const refreshAge = ageMinutes(h.lastRefreshAt, now);
+    const enabled = h.connections.filter((c) => c.enabled);
+    const failing = enabled.filter(isFailing);
+    const names = failing
+      .map((c) => `${c.label} (BM ${c.bmId}, ${c.accounts} accounts)`)
+      .join(", ");
 
-    // Ordered worst-first: a dead token is why nothing refreshed, so it must not be reported as a
-    // mere staleness warning.
+    // Ordered worst-first: no live connection is why nothing refreshed, so it must not be reported
+    // as a mere staleness warning. One dead BM is only a partial outage.
     const verdict =
-      h.tokenValid === false
-        ? `BROKEN — the Meta system-user token is invalid or blocked${h.note ? ` (${h.note})` : ""}, so nothing is being refreshed. Warn the user that every figure is as old as lastRefreshAt before quoting any of it.`
-        : refreshAge === null
-          ? "UNKNOWN — no successful insights refresh has ever been recorded. Do not claim the data is current."
-          : refreshAge > STALE_AFTER_MIN
-            ? `STALE — the last successful refresh was ${hours(refreshAge)} ago; the hourly sync worker may be down. Say this before quoting numbers, and caveat anything about recent days.`
-            : `FRESH — data last refreshed ${hours(refreshAge)} ago. Yesterday is the last COMPLETE day; today's figures are partial until the day ends and syncs.`;
+      h.connections.length === 0
+        ? "BROKEN — no Meta connection is configured, so nothing is being refreshed. An admin must add one in Settings."
+        : enabled.length === 0
+          ? "PAUSED — every Meta connection is paused by an admin, so nothing is being refreshed. Warn the user that every figure is as old as lastRefreshAt."
+          : failing.length === enabled.length
+            ? `BROKEN — every enabled Meta connection is failing (${names}), so nothing is being refreshed. Warn the user that every figure is as old as lastRefreshAt before quoting any of it.`
+            : refreshAge === null
+              ? "UNKNOWN — no successful insights refresh has ever been recorded. Do not claim the data is current."
+              : refreshAge > STALE_AFTER_MIN
+                ? `STALE — the last successful refresh was ${hours(refreshAge)} ago; the hourly sync worker may be down. Say this before quoting numbers, and caveat anything about recent days.`
+                : failing.length > 0
+                  ? `PARTIAL — data last refreshed ${hours(refreshAge)} ago, but these Business Managers are failing and their accounts are NOT refreshing: ${names}. Caveat any figure from those accounts; the rest are current.`
+                  : `FRESH — data last refreshed ${hours(refreshAge)} ago. Yesterday is the last COMPLETE day; today's figures are partial until the day ends and syncs.`;
 
     return {
       verdict,
@@ -78,15 +114,7 @@ export const getDataFreshness: AgentTool = {
       })),
       lastRefreshAt: h.lastRefreshAt,
       ...(refreshAge === null ? {} : { minutesSinceLastRefresh: refreshAge }),
-      token: {
-        valid: h.tokenValid,
-        checkedAt: h.checkedAt,
-        ...(ageMinutes(h.checkedAt, now) === null
-          ? {}
-          : { minutesSinceCheck: ageMinutes(h.checkedAt, now) }),
-        tier: h.tier,
-        ...(h.note ? { note: h.note } : {}),
-      },
+      connections: h.connections.map((c) => connection(c, now)),
       notion: service(h.notion, now),
       notionBudget: service(h.notionBudget, now),
       // Without this the model reads a 5h-old token/Notion timestamp and reports a broken sync,
@@ -113,7 +141,7 @@ export const getSyncStatus: AgentTool = {
       "Returns: `accounts` — `total` ad accounts we can see, `structured` (campaign/ad-set/ad tree synced), `insighted` (daily insights synced) and `errored` (accounts whose last sync failed); a gap between total and insighted means those accounts contribute NOTHING to any figure. " +
       "`refresh.lastAt` / `refresh.oldestAt` — newest and oldest per-account refresh timestamps, with `minutesAgo` for each; a very old `oldestAt` means one account has been left behind even while the rest are current. " +
       "`backfill.insights` and `backfill.breakdown` — how deep the historical fill has got: `pctComplete` (average coverage of each account's achievable window, creation date → today), `remainingChunks` (90-day chunk-advances still to run), `deepestDate` and `shallowestDate` (the oldest date the best- and worst-covered account has reached). A backfill still in progress is the normal explanation for missing old data — it is not data loss. " +
-      "`rateLimit` — `eventsLast24h` (throttle/backoff events; a high number explains slow or partial refreshes), token validity and the Meta access `tier`. " +
+      "`rateLimit` — `eventsLast24h` (throttle/backoff events; a high number explains slow or partial refreshes). `connections` — per Business Manager: token validity, the Meta access `tier` of its app, last pass and `syncError`, `failing` (a failing connection stops only its own accounts). " +
       "`notion` / `notionBudget` — the board read and the independent 🤖 write-back. " +
       `\`events\` — the most recent sync events (kind, HTTP code, account, message, \`pressure\`, \`retryAfterMin\`), and \`errors\` — accounts stuck in the error state with their last error. Both are capped at ${SAMPLE_CAP} rows with \`eventsTotal\` / \`errorsTotal\` giving the true counts; summarize the pattern rather than reciting every row.`,
     input_schema: { type: "object", properties: {} },
@@ -153,12 +181,8 @@ export const getSyncStatus: AgentTool = {
         insights: progress(s.backfill.insights),
         breakdown: progress(s.backfill.breakdown),
       },
-      rateLimit: {
-        eventsLast24h: s.rateLimit.eventsLast24h,
-        tokenValid: s.rateLimit.tokenValid,
-        tokenCheckedAt: s.rateLimit.tokenCheckedAt,
-        tier: s.rateLimit.tier,
-      },
+      rateLimit: { eventsLast24h: s.rateLimit.eventsLast24h },
+      connections: s.connections.map((c) => connection(c, now)),
       notion: service(s.notion, now),
       notionBudget: service(s.notionBudget, now),
       eventsTotal: s.events.length,

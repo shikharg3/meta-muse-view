@@ -4,6 +4,7 @@ import { getSyncStatus } from "@/lib/api/status";
 import { getCurrentUser } from "@/lib/api/auth";
 import { isAdmin } from "@/lib/auth/roles";
 import { fmtRelTime } from "@/lib/format";
+import { isFailing } from "@/lib/health-lines";
 import { cn } from "@/lib/utils";
 import { Database, RefreshCw, AlertTriangle, CheckCircle2, ShieldAlert } from "lucide-react";
 import type { DatasetProgress } from "@/server/fns/status";
@@ -72,26 +73,6 @@ function SyncStatus() {
             tone={healthy ? "ok" : "warn"}
           />
           <Tile
-            label="System-user token"
-            value={s.rateLimit.tokenValid === false ? "invalid" : "valid"}
-            tone={s.rateLimit.tokenValid === false ? "bad" : "ok"}
-          />
-          <Tile
-            label="Token checked"
-            value={s.rateLimit.tokenCheckedAt ? fmtRelTime(s.rateLimit.tokenCheckedAt) : "—"}
-          />
-          <Tile
-            label="Access tier"
-            value={
-              s.rateLimit.tier === "standard"
-                ? "Standard"
-                : s.rateLimit.tier === "development"
-                  ? "Dev tier"
-                  : "unknown"
-            }
-            tone={s.rateLimit.tier === "standard" ? "ok" : s.rateLimit.tier ? "warn" : undefined}
-          />
-          <Tile
             label="Notion sync"
             value={s.notion ? (s.notion.ok ? "OK" : "failing") : "—"}
             tone={s.notion ? (s.notion.ok ? "ok" : "bad") : undefined}
@@ -101,6 +82,94 @@ function SyncStatus() {
             value={s.notionBudget ? (s.notionBudget.ok ? "OK" : "failing") : "—"}
             tone={s.notionBudget ? (s.notionBudget.ok ? "ok" : "bad") : undefined}
           />
+        </div>
+        <div className="space-y-1">
+          <div className="text-[11px] font-medium uppercase text-muted-foreground">
+            Meta connections ({s.connections.length})
+          </div>
+          {s.connections.length === 0 ? (
+            <p className="text-xs text-destructive">
+              No Meta connection configured — add one in Settings.
+            </p>
+          ) : (
+            <div className="rounded-md border border-border divide-y divide-border">
+              {s.connections.map((c) => (
+                <div key={c.id} className="flex items-center gap-3 px-3 py-2 text-[11px]">
+                  <span className="min-w-0 flex-1 truncate">
+                    <span className="font-medium">{c.label}</span>
+                    <span className="ml-1.5 font-mono text-muted-foreground">BM {c.bmId}</span>
+                    <span className="ml-1.5 text-muted-foreground">· {c.accounts} accts</span>
+                  </span>
+                  <span
+                    className={cn(
+                      "shrink-0 font-medium",
+                      !c.enabled
+                        ? "text-muted-foreground"
+                        : c.tokenValid === false
+                          ? "text-destructive"
+                          : c.tokenValid
+                            ? "text-success"
+                            : "text-muted-foreground",
+                    )}
+                    title={c.note ?? undefined}
+                  >
+                    {!c.enabled
+                      ? "paused"
+                      : c.tokenValid === false
+                        ? "token invalid"
+                        : c.tokenValid
+                          ? "token valid"
+                          : "never checked"}
+                    {c.checkedAt && (
+                      <span className="font-normal text-muted-foreground">
+                        {" "}
+                        · {fmtRelTime(c.checkedAt)}
+                      </span>
+                    )}
+                  </span>
+                  <span
+                    className={cn(
+                      "shrink-0",
+                      c.tier === "standard"
+                        ? "text-success"
+                        : c.tier
+                          ? "text-amber-500"
+                          : "text-muted-foreground",
+                    )}
+                  >
+                    {c.tier === "standard"
+                      ? "Standard"
+                      : c.tier === "development"
+                        ? "Dev tier"
+                        : "tier unknown"}
+                  </span>
+                  <span
+                    className={cn(
+                      "w-40 shrink-0 truncate text-right",
+                      c.syncError ? "text-destructive" : "text-muted-foreground",
+                    )}
+                    title={c.syncError ?? undefined}
+                  >
+                    {c.syncError
+                      ? `stopped: ${c.syncError}`
+                      : c.lastSyncAt
+                        ? `pass ${fmtRelTime(c.lastSyncAt)}`
+                        : "no pass yet"}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+          {s.connections.some(isFailing) && (
+            <div className="text-xs text-destructive">
+              {s.connections.filter((c) => c.enabled).every(isFailing)
+                ? "Every enabled Meta connection is failing — the sync is paused."
+                : `Failing: ${s.connections
+                    .filter(isFailing)
+                    .map((c) => `${c.label} (${c.accounts} accts)`)
+                    .join(", ")} — only these accounts are not refreshing; the rest sync normally.`}
+            </div>
+          )}
         </div>
         {s.notion && !s.notion.ok && (
           <div className="text-xs text-destructive">
