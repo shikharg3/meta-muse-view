@@ -1,4 +1,4 @@
-import { eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { db, schema } from "@/db/client";
 import type { MetaClient } from "@/meta/client";
 import { specImage } from "@/server/creative";
@@ -27,7 +27,15 @@ export interface CreativeSpecSync {
   failed: number;
 }
 
-export async function syncCreativeSpecs(client: MetaClient): Promise<CreativeSpecSync> {
+/**
+ * `accountIds` are the accounts this client's token reads: a creative is only readable with the
+ * token of the BM that holds its account, so each connection fetches its own.
+ */
+export async function syncCreativeSpecs(
+  client: MetaClient,
+  accountIds: string[],
+): Promise<CreativeSpecSync> {
+  if (accountIds.length === 0) return { missing: 0, fetched: 0, failed: 0 };
   // An ACTIVE ad whose creative is absent, or present but with neither spec — the pre-pause rows kept
   // thumbnails only for some creatives, so presence of the row is not presence of the specs.
   const rows = await db
@@ -35,9 +43,12 @@ export async function syncCreativeSpecs(client: MetaClient): Promise<CreativeSpe
     .from(schema.ads)
     .leftJoin(schema.adCreatives, eq(schema.adCreatives.id, schema.ads.creativeId))
     .where(
-      sql`${schema.ads.effectiveStatus} = 'ACTIVE' AND ${schema.ads.creativeId} IS NOT NULL
+      and(
+        inArray(schema.ads.accountId, accountIds),
+        sql`${schema.ads.effectiveStatus} = 'ACTIVE' AND ${schema.ads.creativeId} IS NOT NULL
           AND (${schema.adCreatives.id} IS NULL
                OR (${schema.adCreatives.objectStorySpec} IS NULL AND ${schema.adCreatives.assetFeedSpec} IS NULL))`,
+      ),
     );
   const ids = rows.map((r) => r.id).filter((id): id is string => id !== null);
   const out: CreativeSpecSync = { missing: ids.length, fetched: 0, failed: 0 };
@@ -100,8 +111,15 @@ export interface CreativeImageSync {
  * The URL lands in `image_url`, the column the pre-pause sync kept each creative's image in, and
  * `image_hash` doubles as the attempted marker: a hash Meta no longer knows is stored with no URL
  * and not asked about again. After the catch-up a normal cycle makes no API calls.
+ *
+ * `accountIds`: as for `syncCreativeSpecs` — only this client's own BM can read these images.
  */
-export async function syncCreativeImages(client: MetaClient): Promise<CreativeImageSync> {
+export async function syncCreativeImages(
+  client: MetaClient,
+  accountIds: string[],
+): Promise<CreativeImageSync> {
+  if (accountIds.length === 0)
+    return { missing: 0, resolved: 0, unknown: 0, failed: 0, imageless: 0 };
   // Exactly the creatives `creativeImageUrl` has nothing for — the same four sources, read the same way.
   const rows = await db
     .selectDistinct({
@@ -113,11 +131,14 @@ export async function syncCreativeImages(client: MetaClient): Promise<CreativeIm
     .from(schema.ads)
     .innerJoin(schema.adCreatives, eq(schema.adCreatives.id, schema.ads.creativeId))
     .where(
-      sql`${schema.ads.effectiveStatus} = 'ACTIVE'
+      and(
+        inArray(schema.ads.accountId, accountIds),
+        sql`${schema.ads.effectiveStatus} = 'ACTIVE'
           AND ${schema.adCreatives.imageUrl} IS NULL AND ${schema.adCreatives.imageHash} IS NULL
           AND ${schema.adCreatives.thumbnailUrl} IS NULL
           AND ${schema.adCreatives.raw}->'object_story_spec'->'video_data'->>'image_url' IS NULL
           AND ${schema.adCreatives.raw}->'object_story_spec'->'link_data'->>'picture' IS NULL`,
+      ),
     );
   const creatives = new Map(rows.map((r) => [r.id, r]));
   const out: CreativeImageSync = {

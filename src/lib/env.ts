@@ -1,20 +1,6 @@
 import { z } from "zod";
 
 const schema = z.object({
-  META_APP_ID: z.string().optional(),
-  META_APP_SECRET: z.string().optional(),
-  META_SYSTEM_USER_TOKEN: z.string().optional(),
-  META_BUSINESS_ID: z.string().optional(),
-  META_API_VERSION: z.string().default("v25.0"),
-  META_AD_ACCOUNT_IDS: z
-    .string()
-    .default("")
-    .transform((s) =>
-      s
-        .split(",")
-        .map((x) => x.trim())
-        .filter(Boolean),
-    ),
   APP_ENCRYPTION_KEY: z.string().length(64, "APP_ENCRYPTION_KEY must be 64 hex chars (32 bytes)"),
   DATABASE_URL: z.string().min(1),
   // Basic-auth test gate: when BOTH are set, HTTP Basic Auth (a single shared credential) replaces

@@ -4,7 +4,12 @@ import { db, schema } from "@/db/client";
 import { eq } from "drizzle-orm";
 import { Limiter } from "@/meta/limiter";
 import { pacingFor, normalizeTier } from "@/meta/rate-limit";
-import { getCredentials } from "@/lib/credentials";
+import {
+  listConnections,
+  resolveOwners,
+  assignOwners,
+  type MetaConnection,
+} from "@/lib/meta-connections";
 import { syncStructure, syncAccounts } from "./jobs/structure";
 import { syncInsights, syncInsightsRange } from "./jobs/insights";
 import { syncBreakdowns } from "./jobs/breakdowns";
@@ -25,13 +30,18 @@ import {
   recordSyncEvent,
   pruneSyncEvents,
   recordObservedTier,
-  getStoredTier,
+  recordConnectionSync,
   recordServiceHealth,
   msSinceLastCycle,
 } from "./state";
 import { runOnce, type Jobs } from "./run";
 import { syncCreativeImages, syncCreativeSpecs } from "./jobs/creative-specs";
-import { detectSpendDropAlerts, detectAccountAlerts, detectUnassignedSpendAlerts } from "./alerts";
+import {
+  detectSpendDropAlerts,
+  detectAccountAlerts,
+  detectUnassignedSpendAlerts,
+  sendAlertChannelMessage,
+} from "./alerts";
 
 // First sync of an account backfills as much history as Meta retains; later cycles
 // only refresh the trailing edge. Meta caps plain insights at 37 months but
@@ -102,17 +112,15 @@ export async function backfillStep(
   await setCheckpoint(accountId, dataset, { backfilledThrough: since });
   return true;
 }
-/** Build a MetaClient from stored creds with the given limiter (refresh and backfill differ). */
-function buildClient(
-  creds: { appId: string; appSecret: string; token: string; apiVersion: string },
-  limiter: Limiter,
-): MetaClient {
+/** Build a MetaClient for one connection with the given limiter (refresh and backfill differ). The
+ *  limiter is the connection's own: each BM has its own app, so its own rate-limit budget. */
+function buildClient(conn: MetaConnection, limiter: Limiter): MetaClient {
   return new MetaClient(
     {
-      appId: creds.appId,
-      appSecret: creds.appSecret,
-      token: creds.token,
-      version: creds.apiVersion,
+      appId: conn.appId,
+      appSecret: conn.appSecret,
+      token: conn.token,
+      version: conn.apiVersion,
     },
     {
       limiter,
@@ -122,6 +130,80 @@ function buildClient(
       onEvent: (e) => void recordSyncEvent(e).catch(() => {}),
     },
   );
+}
+
+/** Why a connection's token check failed, as recorded on the connection and sent to Telegram. */
+const TOKEN_DEAD = "Meta token invalid/expired or app blocked";
+
+/** A connection whose token checked out, with the accounts it can see this cycle. */
+interface OpenConnection {
+  conn: MetaConnection;
+  client: MetaClient;
+  seen: { id: string; businessId: string | null }[];
+}
+
+/**
+ * Check one connection's token and enumerate its accounts. Returns the failure reason instead when
+ * the token is dead: a hollow pass that writes no data yet reports success is what masked a ~13-day
+ * outage, so a dead token stops ITS connection loudly — and only its connection.
+ */
+async function openConnection(
+  conn: MetaConnection,
+): Promise<OpenConnection | { conn: MetaConnection; error: string }> {
+  // Size pacing from this app's last observed access tier. Unknown/dev → conservative.
+  const pacing = pacingFor(normalizeTier(conn.tier));
+  const client = buildClient(
+    conn,
+    new Limiter(pacing.refresh.concurrency, pacing.refresh.intervalMs),
+  );
+  // Recorded before enumeration, so a deleted/expired app is captured even when enumeration throws.
+  if (!(await recordTokenHealth(conn.id, client))) {
+    console.error(`[sync] ${conn.label}: ${TOKEN_DEAD} — skipping its accounts this cycle`);
+    return { conn, error: TOKEN_DEAD };
+  }
+  // Enumeration can hit a transient rate limit (#80004); fall back to the accounts this connection
+  // already reads, so a throttled getAccounts doesn't stall the whole BM.
+  let seen: OpenConnection["seen"];
+  try {
+    seen = await syncAccounts(client);
+  } catch (e) {
+    console.error(
+      `[sync] ${conn.label}: account enumeration failed; using its known accounts:`,
+      e instanceof Error ? e.message : e,
+    );
+    seen = await db
+      .select({ id: schema.accounts.id, businessId: schema.accounts.businessId })
+      .from(schema.accounts)
+      .where(eq(schema.accounts.connectionId, conn.id));
+  }
+  if (conn.accountIds.length) seen = seen.filter((a) => conn.accountIds.includes(a.id));
+  return { conn, client, seen };
+}
+
+/**
+ * Tell the alert channel when a connection starts or stops failing. Transitions only: a BM that stays
+ * down must not post every hour, and one that recovers must say so, or the last word is a stale alarm.
+ */
+async function notifyConnectionChanges(
+  connections: MetaConnection[],
+  failures: Map<string, string>,
+  ownedCount: Map<string, number>,
+): Promise<void> {
+  const lines: string[] = [];
+  for (const conn of connections) {
+    const wasFailing = conn.isValid === false || conn.syncError !== null;
+    const reason = failures.get(conn.id);
+    if (reason !== undefined && !wasFailing)
+      lines.push(
+        `⚠️ Meta connection "${conn.label}" (BM ${conn.bmId}) stopped syncing: ${reason}. ` +
+          `${ownedCount.get(conn.id) ?? 0} ad account(s) are not refreshing until it is fixed in Settings.`,
+      );
+    else if (reason === undefined && wasFailing)
+      lines.push(`✅ Meta connection "${conn.label}" (BM ${conn.bmId}) is syncing again.`);
+  }
+  if (!lines.length) return;
+  const r = await sendAlertChannelMessage(lines.join("\n"));
+  if (!r.ok) console.error("[sync] connection alert not delivered:", r.error);
 }
 
 /**
@@ -328,54 +410,53 @@ export async function runCycle(opts: { full?: boolean; force?: boolean } = {}): 
       await recordServiceHealth("notion", false, e instanceof Error ? e.message : String(e));
     }
 
-    const creds = await getCredentials();
-    if (!creds) {
+    const connections = await listConnections({ enabledOnly: true });
+    if (!connections.length) {
       console.warn(
-        "[sync] no credentials configured — set them on the Settings page; skipping cycle",
+        "[sync] no Meta connections configured — add one on the Settings page; skipping cycle",
       );
-      await recordServiceHealth(CYCLE_SERVICE, false, "no Meta credentials configured");
+      await recordServiceHealth(CYCLE_SERVICE, false, "no Meta connections configured");
       // `true`: the cycle DID start and consumed its slot. Only the cooldown skip returns false.
-      return true;
-    }
-    // Size pacing from the last observed access tier (persisted). Unknown/dev → conservative.
-    const pacing = pacingFor(normalizeTier(await getStoredTier()));
-    const client = buildClient(
-      creds,
-      new Limiter(pacing.refresh.concurrency, pacing.refresh.intervalMs),
-    );
-    // Record token health up front so a deleted/expired app is captured even when
-    // the account enumeration below throws (otherwise the badge stays stale-green).
-    // If the token is invalid/expired, ABORT loudly instead of running a hollow cycle that writes
-    // no data yet reports success (that masked a ~13-day outage). token_health reflects it too.
-    if (!(await recordTokenHealth(client))) {
-      console.error(
-        "[sync] token invalid/expired — aborting cycle (fix Meta credentials on Settings). No data was refreshed.",
-      );
-      // Recorded as a service failure, not just a log line: a token that dies overnight otherwise
-      // shows up only as data quietly going stale. This is what a 15h outage looked like.
-      await recordServiceHealth(CYCLE_SERVICE, false, "Meta token invalid/expired or app blocked");
       return true;
     }
     // Keep the API event log bounded — it's a recent-activity view, not an audit trail.
     await pruneSyncEvents().catch((e) => console.error("[sync] prune events failed:", e));
-    // Account enumeration can hit a transient rate limit (#80004); fall back to the accounts
-    // already known in the DB so a throttled getAccounts doesn't abort the whole cycle.
-    let owned: string[];
-    try {
-      owned = await syncAccounts(client, creds.businessId);
-    } catch (e) {
-      console.error(
-        "[sync] account enumeration failed; using known DB accounts:",
-        e instanceof Error ? e.message : e,
-      );
-      owned = (await db.select({ id: schema.accounts.id }).from(schema.accounts)).map((r) => r.id);
+
+    // Every connection checks its token and lists its accounts. Each BM has its own app, hence its
+    // own rate limits, so they share nothing and run side by side.
+    const opened = await Promise.all(connections.map(openConnection));
+    const failures = new Map<string, string>();
+    const live: OpenConnection[] = [];
+    for (const o of opened) {
+      if ("error" in o) failures.set(o.conn.id, o.error);
+      else live.push(o);
     }
-    const ids = creds.accountIds.length ? owned.filter((a) => creds.accountIds.includes(a)) : owned;
+
+    // One reader per account, even when an account is shared into several BMs.
+    const accountRows = await db
+      .select({ id: schema.accounts.id, connectionId: schema.accounts.connectionId })
+      .from(schema.accounts);
+    const owner = new Map(accountRows.map((r) => [r.id, r.connectionId]));
+    const changed = resolveOwners(
+      live.map((l) => ({ connectionId: l.conn.id, bmId: l.conn.bmId, accounts: l.seen })),
+      owner,
+    );
+    await assignOwners(changed);
+    for (const [id, connectionId] of changed) owner.set(id, connectionId);
+    // What each connection refreshes: the accounts it saw this cycle AND now owns. An account it
+    // owns but no longer sees was taken off its system user — its token cannot read it any more.
+    const readable = new Map(
+      live.map((l) => [
+        l.conn.id,
+        l.seen.map((a) => a.id).filter((id) => owner.get(id) === l.conn.id),
+      ]),
+    );
+
     const structured = await getStructuredAccountIds();
-    const ordered = orderUnsyncedFirst(ids, structured);
     // Skip already-synced disabled accounts on the hourly CORE refresh: they produce no new data,
-    // the backfill finishes their history, and the enumeration above keeps status current so they
-    // rejoin instantly when re-enabled. The daily FULL pass still refreshes them.
+    // the backfill finishes their history, and enumeration keeps status current so they rejoin
+    // instantly when re-enabled. The daily FULL pass still refreshes them. Read after enumeration,
+    // so a status that changed this cycle already counts.
     const disabled = opts.full
       ? new Set<string>()
       : new Set(
@@ -387,31 +468,77 @@ export async function runCycle(opts: { full?: boolean; force?: boolean } = {}): 
             .filter((a) => accountStatus(a.status) === "DISABLED")
             .map((a) => a.id),
         );
-    const refreshIds = refreshAccountIds(ordered, disabled, structured, opts.full ?? false);
-    const fresh = refreshIds.reduce((n, id) => (structured.has(id) ? n : n + 1), 0);
-    const skipped = ordered.length - refreshIds.length;
-    console.log(
-      `[sync] ${opts.full ? "full" : "core"} refresh: ${refreshIds.length} accounts ` +
-        `(${fresh} never synced → first${skipped ? `, ${skipped} disabled skipped` : ""})`,
+    const jobs = buildRefreshJobs(opts.full ?? false);
+    const outcomes = await Promise.allSettled(
+      live.map(async (l): Promise<string | null> => {
+        const ordered = orderUnsyncedFirst(readable.get(l.conn.id) ?? [], structured);
+        const refreshIds = refreshAccountIds(ordered, disabled, structured, opts.full ?? false);
+        const fresh = refreshIds.reduce((n, id) => (structured.has(id) ? n : n + 1), 0);
+        const skipped = ordered.length - refreshIds.length;
+        console.log(
+          `[sync] ${l.conn.label}: ${opts.full ? "full" : "core"} refresh of ${refreshIds.length} ` +
+            `accounts (${fresh} never synced → first${skipped ? `, ${skipped} disabled skipped` : ""})`,
+        );
+        try {
+          await runOnce({ client: l.client, accountIds: refreshIds, jobs });
+          return null;
+        } catch (e) {
+          // Meta is failing everything for this app, or its token died mid-pass. Stop this
+          // connection; the others carry on.
+          if (e instanceof MetaAuthError || e instanceof MetaCircuitOpenError) {
+            console.error(`[sync] ${l.conn.label}: stopped early:`, e.message);
+            return e.message;
+          }
+          throw e;
+        } finally {
+          // Persist the tier seen on this app's live headers so its next cycle sizes pacing
+          // correctly (a downgrade after an app swap pulls concurrency back down automatically).
+          await recordObservedTier(l.conn.id, l.client.observedTier());
+        }
+      }),
     );
-    try {
-      await runOnce({ client, accountIds: refreshIds, jobs: buildRefreshJobs(opts.full ?? false) });
-    } catch (e) {
-      // Meta is failing everything, or the token died mid-cycle. Stop here rather than continuing
-      // into alert detection and the Notion push on data we know is incomplete.
-      if (e instanceof MetaAuthError || e instanceof MetaCircuitOpenError) {
-        console.error("[sync] cycle stopped early:", e.message);
-        await recordServiceHealth(CYCLE_SERVICE, false, e.message);
-        await recordObservedTier(client.observedTier());
-        return true;
+    let unexpected: unknown = null;
+    for (const [i, outcome] of outcomes.entries()) {
+      if (outcome.status === "fulfilled") {
+        if (outcome.value !== null) failures.set(live[i].conn.id, outcome.value);
+        continue;
       }
-      throw e;
+      const reason = outcome.reason;
+      failures.set(live[i].conn.id, reason instanceof Error ? reason.message : String(reason));
+      unexpected ??= reason;
     }
-    // Persist the tier seen on this cycle's live headers so the next cycle sizes pacing correctly
-    // (a downgrade after an app swap pulls concurrency back down automatically).
-    await recordObservedTier(client.observedTier());
+    for (const conn of connections)
+      await recordConnectionSync(conn.id, failures.get(conn.id) ?? null);
+    const ownedCount = new Map<string, number>();
+    for (const connectionId of owner.values())
+      if (connectionId !== null)
+        ownedCount.set(connectionId, (ownedCount.get(connectionId) ?? 0) + 1);
+    await notifyConnectionChanges(connections, failures, ownedCount).catch((e) =>
+      console.error("[sync] connection alert failed:", e),
+    );
+    if (unexpected !== null) throw unexpected;
+
+    const skipped = connections
+      .filter((c) => failures.has(c.id))
+      .map((c) => `${c.label} (${failures.get(c.id)})`);
+    const completed = live.filter((l) => !failures.has(l.conn.id));
+    if (!completed.length) {
+      // Nothing was refreshed: stop here rather than continuing into alert detection and the Notion
+      // push on data we know is stale. Recorded as a service failure, not just a log line — a token
+      // that dies overnight otherwise shows only as data quietly going stale (a 15h outage did).
+      const note = skipped.join("; ");
+      console.error("[sync] no connection refreshed:", note);
+      await recordServiceHealth(CYCLE_SERVICE, false, note);
+      return true;
+    }
+    // Accounts whose data this cycle did not refresh — a failed or disabled connection, or none at
+    // all. Their latest day is missing, which the alert rules would read as spend collapsing to zero.
+    const completedIds = new Set(completed.map((l) => l.conn.id));
+    const stale = [...owner]
+      .filter(([, connectionId]) => connectionId === null || !completedIds.has(connectionId))
+      .map(([id]) => id);
     try {
-      const n = await detectSpendDropAlerts();
+      const n = await detectSpendDropAlerts({ skip: stale });
       if (n > 0) console.log(`[sync] alerts: ${n} new spend-drop alert(s)`);
     } catch (e) {
       console.error("[sync] alert detection failed:", e);
@@ -419,7 +546,7 @@ export async function runCycle(opts: { full?: boolean; force?: boolean } = {}): 
     // Account-level alerts: disabled, nearly out of prepaid budget, and active-but-stopped. Runs
     // every cycle so a disable or a drained account surfaces within the hour.
     try {
-      const a = await detectAccountAlerts();
+      const a = await detectAccountAlerts({ skip: stale });
       const total = a.account_disabled + a.low_funds + a.no_spend;
       if (total > 0)
         console.log(
@@ -437,27 +564,31 @@ export async function runCycle(opts: { full?: boolean; force?: boolean } = {}): 
       console.error("[sync] unassigned spend alert detection failed:", e);
     }
     // Feeds the board's Destination URL column. Creatives are immutable, so this only ever fetches
-    // ids it has never seen — two fields, by id, for creatives behind ACTIVE ads.
-    try {
-      const cs = await syncCreativeSpecs(client);
-      if (cs.fetched || cs.failed)
-        console.log(
-          `[sync] creative specs: ${cs.fetched} fetched, ${cs.failed} unavailable (of ${cs.missing} missing)`,
-        );
-    } catch (e) {
-      console.error("[sync] creative spec sync failed:", e);
-    }
-    // After the specs, because it reads them: a spec names its image by hash, and without a URL an
-    // image ad has no thumbnail. The same shape — a catch-up once, then only creatives never seen.
-    try {
-      const ci = await syncCreativeImages(client);
-      if (ci.resolved || ci.unknown || ci.failed)
-        console.log(
-          `[sync] creative images: ${ci.resolved} resolved, ${ci.unknown} unknown to Meta, ` +
-            `${ci.failed} failed, ${ci.imageless} with no image (of ${ci.missing} missing)`,
-        );
-    } catch (e) {
-      console.error("[sync] creative image sync failed:", e);
+    // ids it has never seen — two fields, by id, for creatives behind ACTIVE ads. Each connection
+    // fetches its own accounts' creatives: no other BM's token can read them.
+    for (const l of completed) {
+      const accountIds = readable.get(l.conn.id) ?? [];
+      try {
+        const cs = await syncCreativeSpecs(l.client, accountIds);
+        if (cs.fetched || cs.failed)
+          console.log(
+            `[sync] ${l.conn.label}: creative specs: ${cs.fetched} fetched, ${cs.failed} unavailable (of ${cs.missing} missing)`,
+          );
+      } catch (e) {
+        console.error(`[sync] ${l.conn.label}: creative spec sync failed:`, e);
+      }
+      // After the specs, because it reads them: a spec names its image by hash, and without a URL
+      // an image ad has no thumbnail. The same shape — a catch-up once, then only creatives never seen.
+      try {
+        const ci = await syncCreativeImages(l.client, accountIds);
+        if (ci.resolved || ci.unknown || ci.failed)
+          console.log(
+            `[sync] ${l.conn.label}: creative images: ${ci.resolved} resolved, ${ci.unknown} unknown to Meta, ` +
+              `${ci.failed} failed, ${ci.imageless} with no image (of ${ci.missing} missing)`,
+          );
+      } catch (e) {
+        console.error(`[sync] ${l.conn.label}: creative image sync failed:`, e);
+      }
     }
     // Daily only: push the deliverable daily budget and trailing spend back onto the Notion board.
     // Runs after the refresh above so the campaign/ad-set/account rows it reads are current.
@@ -482,7 +613,14 @@ export async function runCycle(opts: { full?: boolean; force?: boolean } = {}): 
       }
     }
     console.log("[sync] cycle done");
-    await recordServiceHealth(CYCLE_SERVICE, true, `${opts.full ? "full" : "core"}: completed`);
+    await recordServiceHealth(
+      CYCLE_SERVICE,
+      true,
+      `${opts.full ? "full" : "core"}: completed` +
+        (skipped.length
+          ? ` — ${skipped.length} of ${connections.length} connections skipped: ${skipped.join("; ")}`
+          : ""),
+    );
     return true;
   } finally {
     running = false;
@@ -503,37 +641,66 @@ export async function runCycle(opts: { full?: boolean; force?: boolean } = {}): 
  * in scope because enumeration keeps `accounts.status` current.
  */
 export async function runBackfillCycle(deadlineMs?: number): Promise<void> {
-  const creds = await getCredentials();
-  if (!creds) return;
-  const pacing = pacingFor(normalizeTier(await getStoredTier()));
-  const client = buildClient(creds, new Limiter(pacing.backfill.http, pacing.backfill.intervalMs));
+  // A connection whose token is known dead would only trip its circuit breaker; the refresh cycle
+  // re-checks it hourly and brings it back here once it passes.
+  const connections = (await listConnections({ enabledOnly: true })).filter(
+    (c) => c.isValid !== false,
+  );
+  if (!connections.length) return;
   const rows = await db
-    .select({ id: schema.accounts.id, status: schema.accounts.status })
+    .select({
+      id: schema.accounts.id,
+      status: schema.accounts.status,
+      connectionId: schema.accounts.connectionId,
+    })
     .from(schema.accounts);
   const structured = await getStructuredAccountIds();
   const disabled = new Set(
     rows.filter((a) => accountStatus(a.status) === "DISABLED").map((a) => a.id),
   );
-  const ids = refreshAccountIds(
-    orderUnsyncedFirst(
-      rows.map((r) => r.id),
-      structured,
+  const pastDeadline = (): boolean => deadlineMs !== undefined && Date.now() >= deadlineMs;
+  // Separate apps, separate budgets: each connection backfills its own accounts concurrently.
+  await Promise.all(
+    connections.map((conn) =>
+      backfillConnection(
+        conn,
+        rows.filter((r) => r.connectionId === conn.id).map((r) => r.id),
+        structured,
+        disabled,
+        pastDeadline,
+      ),
     ),
+  );
+}
+
+async function backfillConnection(
+  conn: MetaConnection,
+  accountIds: string[],
+  structured: Set<string>,
+  disabled: Set<string>,
+  pastDeadline: () => boolean,
+): Promise<void> {
+  const ids = refreshAccountIds(
+    orderUnsyncedFirst(accountIds, structured),
     disabled,
     structured,
     false,
   );
-  const skipped = rows.length - ids.length;
+  if (!ids.length) return;
+  const skipped = accountIds.length - ids.length;
   if (skipped > 0)
-    console.log(`[backfill] ${ids.length} accounts (${skipped} already-synced disabled skipped)`);
-  const pastDeadline = (): boolean => deadlineMs !== undefined && Date.now() >= deadlineMs;
+    console.log(
+      `[backfill] ${conn.label}: ${ids.length} accounts (${skipped} already-synced disabled skipped)`,
+    );
+  const pacing = pacingFor(normalizeTier(conn.tier));
+  const client = buildClient(conn, new Limiter(pacing.backfill.http, pacing.backfill.intervalMs));
   // Advance every account by one chunk per pass, looping until nothing is left to backfill or the
   // deadline hits (each pass no-ops cheaply for already-complete accounts). Parallel metric groups
   // + the wider limiter make a pass fast, so full history clears in a few passes instead of one
   // chunk per hourly cycle.
   let advanced = true;
-  // Set when Meta itself is failing, so the whole pass stops instead of retrying the same broken
-  // window once per remaining account.
+  // Set when Meta itself is failing for this app, so its pass stops instead of retrying the same
+  // broken window once per remaining account. Other connections are unaffected.
   let halted: Error | null = null;
   while (advanced && !pastDeadline() && !halted) {
     advanced = false;
@@ -551,6 +718,6 @@ export async function runBackfillCycle(deadlineMs?: number): Promise<void> {
       }
     });
   }
-  if (halted) console.error("[backfill] stopped early:", (halted as Error).message);
-  await recordObservedTier(client.observedTier());
+  if (halted) console.error(`[backfill] ${conn.label}: stopped early:`, (halted as Error).message);
+  await recordObservedTier(conn.id, client.observedTier());
 }

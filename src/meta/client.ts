@@ -478,7 +478,7 @@ export class MetaClient implements InsightsClient {
     return out;
   }
 
-  async getAccounts(_businessId: string): Promise<GraphNode[]> {
+  async getAccounts(): Promise<GraphNode[]> {
     // Lean field set (only what syncAccounts persists) + smaller pages: the full ~80-field account
     // expansion over 100+ accounts makes Meta 500. A system-user token reads exactly its assigned
     // accounts, which is what /me/adaccounts returns; getChildren drops any field it can't read.

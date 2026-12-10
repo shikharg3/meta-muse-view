@@ -1,5 +1,6 @@
 import {
   and,
+  asc,
   desc,
   eq,
   gte,
@@ -1522,22 +1523,23 @@ export async function fetchCampaignOptions(
 }
 
 export async function fetchBusinessSummary(): Promise<{
-  businessId: string;
+  /** Business Managers the sync reads, oldest first. Empty = nothing configured. */
+  businesses: { label: string; bmId: string }[];
   accountCount: number;
   lastSyncAt: string | null;
   syncRunning: boolean;
 }> {
-  const [cred] = await db
-    .select({ businessId: schema.metaCredentials.businessId })
-    .from(schema.metaCredentials)
-    .where(eq(schema.metaCredentials.id, "singleton"));
+  const businesses = await db
+    .select({ label: schema.metaConnections.label, bmId: schema.metaConnections.bmId })
+    .from(schema.metaConnections)
+    .orderBy(asc(schema.metaConnections.createdAt), asc(schema.metaConnections.id));
   const [counted] = await db.select({ count: sql<number>`count(*)` }).from(schema.accounts);
   const [sync] = await db
     .select({ last: sql<string | null>`max(${schema.syncState.lastInsightsSync})` })
     .from(schema.syncState);
   const last = sync?.last ? new Date(sync.last) : null;
   return {
-    businessId: cred?.businessId ?? "",
+    businesses,
     accountCount: num(counted?.count),
     lastSyncAt: last && !Number.isNaN(last.getTime()) ? last.toISOString() : null,
     syncRunning: isCycleRunning(),

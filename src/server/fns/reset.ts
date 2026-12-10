@@ -1,20 +1,30 @@
 import { sql } from "drizzle-orm";
-import { db } from "@/db/client";
+import { db, schema } from "@/db/client";
 import { runCycle, isCycleRunning } from "@/sync/cycle";
 import { requireAdmin, audit } from "./auth";
 
 /**
- * Wipe every synced artifact (structure, insights, sync/token state) while
- * keeping stored credentials. sync_state removal makes the next cycle treat
- * every account as a first run, i.e. a full 90-day backfill.
+ * Wipe every synced artifact (structure, insights, sync state, each connection's token health)
+ * while keeping the connections themselves. sync_state removal makes the next cycle treat every
+ * account as a first run, i.e. a full backfill; the cleared tier puts every app back on
+ * conservative pacing until the cycle re-observes it.
  */
 export async function wipeSyncedData(): Promise<void> {
   await db.execute(sql`
     truncate table
       accounts, campaigns, ad_sets, ads, ad_creatives,
       insights_daily, insights_breakdown_daily,
-      sync_state, token_health
+      sync_state
   `);
+  await db.update(schema.metaConnections).set({
+    checkedAt: null,
+    isValid: null,
+    scopes: null,
+    note: null,
+    tier: null,
+    syncedAt: null,
+    syncError: null,
+  });
 }
 
 export interface ResetResult {

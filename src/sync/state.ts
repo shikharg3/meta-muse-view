@@ -56,7 +56,11 @@ export async function markSync(
     });
 }
 
-export async function recordTokenHealth(client: InsightsClient): Promise<boolean> {
+/** Record one connection's `debug_token` verdict; returns whether its token is usable. */
+export async function recordTokenHealth(
+  connectionId: string,
+  client: InsightsClient,
+): Promise<boolean> {
   let isValid = false;
   let scopes: string[] = [];
   let note: string | null = null;
@@ -68,28 +72,31 @@ export async function recordTokenHealth(client: InsightsClient): Promise<boolean
     note = e instanceof Error ? e.message : String(e);
   }
   await db
-    .insert(schema.tokenHealth)
-    .values({ id: "singleton", checkedAt: new Date(), isValid, scopes, note })
-    .onConflictDoUpdate({
-      target: schema.tokenHealth.id,
-      set: { checkedAt: new Date(), isValid, scopes, note },
-    });
+    .update(schema.metaConnections)
+    .set({ checkedAt: new Date(), isValid, scopes, note })
+    .where(eq(schema.metaConnections.id, connectionId));
   return isValid;
 }
 
-/** Persist the access tier observed from live BUC headers so the next cycle can size its pacing. */
-export async function recordObservedTier(tier: string | null): Promise<void> {
+/** Persist the access tier observed on a connection's live BUC headers, so its next cycle can size
+ *  its pacing. A null observation (no header seen) keeps the last known tier. */
+export async function recordObservedTier(connectionId: string, tier: string | null): Promise<void> {
   if (!tier) return;
-  await db.update(schema.tokenHealth).set({ tier }).where(eq(schema.tokenHealth.id, "singleton"));
+  await db
+    .update(schema.metaConnections)
+    .set({ tier })
+    .where(eq(schema.metaConnections.id, connectionId));
 }
 
-/** Last observed access tier (null when never seen), read before a cycle to choose pacing. */
-export async function getStoredTier(): Promise<string | null> {
-  const [row] = await db
-    .select({ tier: schema.tokenHealth.tier })
-    .from(schema.tokenHealth)
-    .where(eq(schema.tokenHealth.id, "singleton"));
-  return row?.tier ?? null;
+/** Stamp the end of a refresh pass over a connection's accounts: `error` null = it finished. */
+export async function recordConnectionSync(
+  connectionId: string,
+  error: string | null,
+): Promise<void> {
+  await db
+    .update(schema.metaConnections)
+    .set({ syncedAt: new Date(), syncError: error })
+    .where(eq(schema.metaConnections.id, connectionId));
 }
 
 export interface ServiceHealth {

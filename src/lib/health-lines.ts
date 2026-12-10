@@ -3,9 +3,12 @@
  *
  * Lives here rather than inside `MetaStatus.tsx` for the reason `delivery-status.ts` does: deciding
  * which of several health sources gets to speak, and in what tone, is precedence logic worth testing
- * in isolation. This module imports nothing from `server/`, `db/` or `sync/` — the caller passes the
- * already-fetched health in, and `now` is an argument so the staleness branches are testable.
+ * in isolation. This module imports nothing from `server/`, `db/` or `sync/` at runtime — the caller
+ * passes the already-fetched health in, and `now` is an argument so the staleness branches are
+ * testable.
  */
+
+import type { ConnectionHealth } from "@/lib/meta-connections";
 
 /** One background service's last recorded health, reduced to what the badge needs. */
 export interface HealthSource {
@@ -15,11 +18,10 @@ export interface HealthSource {
 }
 
 export interface HealthInput {
-  tokenValid: boolean | null;
-  checkedAt: string | null;
-  /** Meta access tier, as `normalizeTier` reports it. */
-  tier: string | null;
-  note: string | null;
+  /** One per Meta connection (Business Manager). Each token dies alone and stops only its own
+   *  accounts, so the badge judges them separately and only calls the sync paused when EVERY
+   *  enabled connection is failing. */
+  connections: ConnectionHealth[];
   /** `notion` — reads the client/account mapping off the board. */
   notion: HealthSource | null;
   /** `notion-budget` — writes the 🤖 columns back to the board. */
@@ -120,51 +122,114 @@ function excuseTitle(e: { kind: "running" | "settling"; phase: string; age: numb
     : `the ${e.phase} pass finished ${hrs} ago and the next one re-checks shortly`;
 }
 
+/** A connection an admin left enabled that cannot sync: dead token, or its last pass stopped. */
+export function isFailing(c: ConnectionHealth): boolean {
+  return c.enabled && (c.tokenValid === false || c.syncError !== null);
+}
+
+/** Why one connection is failing, in a tooltip's words. */
+function failure(c: ConnectionHealth): string {
+  const why =
+    c.tokenValid === false
+      ? `token invalid${c.note ? `: ${c.note}` : ""}`
+      : `last pass stopped: ${c.syncError}`;
+  return `${c.label} (BM ${c.bmId}, ${c.accounts} account${c.accounts === 1 ? "" : "s"}) — ${why}`;
+}
+
+/** The tier shown next to "Meta OK": one shared tier by name, or how many apps are on dev tier. */
+function tiersLabel(live: ConnectionHealth[]): string | null {
+  const tiers = new Set(live.map((c) => c.tier));
+  if (tiers.size === 1) {
+    const only = live[0]?.tier;
+    return only === "standard" ? "Standard" : only === "development" ? "Dev tier" : null;
+  }
+  const dev = live.filter((c) => c.tier === "development").length;
+  return dev ? `${dev} on Dev tier` : null;
+}
+
 function metaLine(d: HealthInput, now: number): StatusLine {
-  const age = ageMin(d.checkedAt, now);
-  const tierLabel =
-    d.tier === "standard" ? "Standard" : d.tier === "development" ? "Dev tier" : null;
-  if (d.tokenValid === false) {
+  if (d.connections.length === 0) {
     return {
       tone: "bad",
-      label: "Meta: token invalid",
-      title: d.note
-        ? `Meta system-user token invalid/blocked: ${d.note}`
-        : "Meta system-user token is invalid or blocked — check Settings.",
+      label: "Meta: not configured",
+      title: "No Meta connection configured — add one in Settings.",
     };
   }
-  if (d.tokenValid === null) {
+  const enabled = d.connections.filter((c) => c.enabled);
+  if (enabled.length === 0) {
+    return {
+      tone: "warn",
+      label: "Meta: all paused",
+      title: "Every Meta connection is paused in Settings — no ad account is refreshing.",
+    };
+  }
+  const failing = enabled.filter(isFailing);
+  if (failing.length === enabled.length) {
+    return {
+      tone: "bad",
+      label: "Meta: sync paused",
+      title: `Every enabled Meta connection is failing — nothing is refreshing. ${failing.map(failure).join(" · ")}`,
+    };
+  }
+  if (failing.length > 0) {
+    // One BM's dead token stops only its own accounts: a warning that names it, never "paused".
+    const accounts = failing.reduce((n, c) => n + c.accounts, 0);
+    return {
+      tone: "warn",
+      label:
+        failing.length === 1
+          ? `Meta: ${failing[0].label} failing`
+          : `Meta: ${failing.length} BMs failing`,
+      title:
+        `${failing.map(failure).join(" · ")} — ${accounts} account${accounts === 1 ? "" : "s"} not refreshing; ` +
+        `the other ${enabled.length - failing.length} connection${enabled.length - failing.length === 1 ? "" : "s"} sync normally.`,
+    };
+  }
+  const verified = enabled.filter((c) => c.tokenValid === true);
+  if (verified.length === 0) {
     return {
       tone: "idle",
       label: "Meta: not checked",
-      title: "Meta token not verified yet — the sync will check it on the next cycle.",
+      title: "Meta tokens not verified yet — the sync will check them on the next cycle.",
     };
   }
+  const unchecked = enabled.length - verified.length;
+  const pending = unchecked
+    ? ` · ${unchecked} connection${unchecked === 1 ? "" : "s"} not verified yet`
+    : "";
+  const tier = tiersLabel(verified);
+  const label = tier ? `Meta OK · ${tier}` : "Meta OK";
+  const what =
+    verified.length === 1
+      ? `Meta connection ${verified[0].label} OK`
+      : `${verified.length} Meta connections OK`;
+  const tierNote = tier ? ` · ${tier} rate limits` : "";
+  // Every connection is re-checked at the TOP of each cycle, so the oldest check dates the pass.
+  const oldest = verified
+    .map((c) => c.checkedAt)
+    .reduce<string | null>((a, b) => (a === null || (b !== null && b < a) ? b : a), null);
+  const age = ageMin(oldest, now);
   if (age !== null && age > STALE_AFTER_MIN) {
-    // The token is re-checked at the TOP of each cycle, so this age is the age of the current
-    // pass's start, not evidence the worker is down. Only warn when the cycle cannot explain it.
+    // That age is the age of the current pass's start, not evidence the worker is down. Only warn
+    // when the cycle cannot explain it.
     const excuse = cycleExcuse(d.syncCycle, now);
     if (!excuse) {
       return {
         tone: "warn",
         label: "Meta: sync stale",
-        title: `Token OK, but last verified ${Math.round(age / 60)}h ago — the sync worker may be down.`,
+        title: `Tokens OK, but last verified ${Math.round(age / 60)}h ago — the sync worker may be down.`,
       };
     }
     return {
       tone: "ok",
-      label: tierLabel ? `Meta OK · ${tierLabel}` : "Meta OK",
-      title:
-        `Meta app + system token OK${tierLabel ? ` · ${tierLabel} rate limits` : ""} · ` +
-        `last verified ${clock(d.checkedAt)} — ${excuseTitle(excuse)}`,
+      label,
+      title: `${what}${tierNote}${pending} · last verified ${clock(oldest)} — ${excuseTitle(excuse)}`,
     };
   }
   return {
     tone: "ok",
-    label: tierLabel ? `Meta OK · ${tierLabel}` : "Meta OK",
-    title:
-      `Meta app + system token OK${tierLabel ? ` · ${tierLabel} rate limits` : ""}` +
-      (d.checkedAt ? ` · checked ${clock(d.checkedAt)}` : ""),
+    label,
+    title: `${what}${tierNote}${pending}` + (oldest ? ` · checked ${clock(oldest)}` : ""),
   };
 }
 

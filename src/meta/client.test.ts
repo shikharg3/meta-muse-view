@@ -62,8 +62,7 @@ test("getAccounts enumerates strictly via /me/adaccounts (token's assigned set),
     { appId: "1", appSecret: "s", token: "t", version: "v25.0" },
     { fetchImpl: fetchImpl as unknown as typeof fetch, sleep: async () => {} },
   );
-  // Numeric BM id present, but enumeration still only uses /me/adaccounts.
-  const ids = (await client.getAccounts("696773192960095")).map((a) => a.id).sort();
+  const ids = (await client.getAccounts()).map((a) => a.id).sort();
   expect(ids).toEqual(["act_1", "act_2"]);
   expect(calls).toHaveLength(1);
   expect(calls[0]).toContain("me/adaccounts");

@@ -1,5 +1,5 @@
 import { test, expect, beforeEach } from "bun:test";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { db, schema } from "@/db/client";
 import {
   isFirstInsightsSync,
@@ -11,7 +11,6 @@ import {
   getRecentSyncEvents,
   pruneSyncEvents,
   recordObservedTier,
-  getStoredTier,
   recordServiceHealth,
   getServiceHealth,
 } from "./state";
@@ -19,9 +18,17 @@ import type { InsightsClient } from "@/meta/types";
 
 beforeEach(async () => {
   await db.execute(
-    sql`truncate table sync_state, token_health, sync_checkpoints, sync_events, service_health cascade`,
+    sql`truncate table sync_state, meta_connections, sync_checkpoints, sync_events, service_health cascade`,
   );
 });
+
+const connection = async (id: string, bmId: string) => {
+  await db
+    .insert(schema.metaConnections)
+    .values({ id, label: id, bmId, appId: bmId, appSecretEnc: "x", tokenEnc: "y" });
+};
+const connectionRow = async (id: string) =>
+  (await db.select().from(schema.metaConnections).where(eq(schema.metaConnections.id, id)))[0];
 
 test("markSync advances a phase timestamp only on success", async () => {
   await markSync("act_1", "structure", null);
@@ -33,14 +40,18 @@ test("markSync advances a phase timestamp only on success", async () => {
   expect(row.lastInsightsSync).toBeNull();
 });
 
-test("recordTokenHealth stores debug_token result", async () => {
+test("recordTokenHealth stores the debug_token result on that connection only", async () => {
+  await connection("a", "1");
+  await connection("b", "2");
   const client = {
     debugToken: async () => ({ is_valid: true, scopes: ["ads_read"] }),
   } as InsightsClient;
-  await recordTokenHealth(client);
-  const rows = await db.select().from(schema.tokenHealth);
-  expect(rows[0].isValid).toBe(true);
-  expect(rows[0].scopes).toEqual(["ads_read"]);
+  await recordTokenHealth("a", client);
+  const a = await connectionRow("a");
+  expect(a.isValid).toBe(true);
+  expect(a.scopes).toEqual(["ads_read"]);
+  expect(a.checkedAt).not.toBeNull();
+  expect((await connectionRow("b")).checkedAt).toBeNull();
 });
 
 test("isFirstInsightsSync flips only after a successful insights sync", async () => {
@@ -100,16 +111,14 @@ test("sync events round-trip newest-first and prune by age", async () => {
   expect(afterPrune[0].code).toBe(17);
 });
 
-test("observed tier persists on the singleton row; a null observation never clobbers it", async () => {
-  expect(await getStoredTier()).toBeNull(); // no row yet → unknown
-  await recordTokenHealth({
-    debugToken: async () => ({ is_valid: true, scopes: [] as string[] }),
-  } as InsightsClient);
-  expect(await getStoredTier()).toBeNull(); // row exists but tier not observed yet
-  await recordObservedTier("standard_access");
-  expect(await getStoredTier()).toBe("standard_access");
-  await recordObservedTier(null); // a blank observation must preserve the last known tier
-  expect(await getStoredTier()).toBe("standard_access");
+test("observed tier is per connection; a null observation never clobbers it", async () => {
+  await connection("a", "1");
+  await connection("b", "2");
+  await recordObservedTier("a", "standard_access");
+  expect((await connectionRow("a")).tier).toBe("standard_access");
+  expect((await connectionRow("b")).tier).toBeNull(); // another app's tier is its own
+  await recordObservedTier("a", null); // a blank observation must preserve the last known tier
+  expect((await connectionRow("a")).tier).toBe("standard_access");
 });
 
 test("service health round-trips and upserts one row per service", async () => {

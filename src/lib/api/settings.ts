@@ -1,18 +1,26 @@
 import { createServerFn } from "@tanstack/react-start";
-import type { CredsForm } from "@/server/fns/settings";
+import type { ConnectionInput } from "@/lib/meta-connections";
 import * as ops from "@/server/api/ops/settings";
 
 export const getSettings = createServerFn({ method: "GET" }).handler(() =>
   ops.getSettings.run(undefined),
 );
 
-export const saveCredentialsForm = createServerFn({ method: "POST" })
-  .inputValidator((d: CredsForm) => d)
-  .handler(({ data }) => ops.saveCredentialsForm.run(data));
-
-export const testConnection = createServerFn({ method: "POST" }).handler(() =>
-  ops.testConnection.run(undefined),
+export const listMetaConnections = createServerFn({ method: "GET" }).handler(() =>
+  ops.listMetaConnections.run(undefined),
 );
+
+export const saveMetaConnection = createServerFn({ method: "POST" })
+  .inputValidator((d: ConnectionInput) => d)
+  .handler(({ data }) => ops.saveMetaConnection.run(data));
+
+export const deleteMetaConnection = createServerFn({ method: "POST" })
+  .inputValidator((d: { id: string }) => d)
+  .handler(({ data }) => ops.deleteMetaConnection.run(data));
+
+export const testMetaConnection = createServerFn({ method: "POST" })
+  .inputValidator((d: { id: string }) => d)
+  .handler(({ data }) => ops.testMetaConnection.run(data));
 
 /** Wipes all synced data (keeps credentials) and starts a full backfill resync. */
 export const resetAndResync = createServerFn({ method: "POST" }).handler(() =>

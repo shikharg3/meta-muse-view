@@ -9,11 +9,11 @@ const DOT: Record<Tone, string> = {
   idle: "bg-muted-foreground",
 };
 
-/** Always-visible health indicator in the sidebar footer: the Meta app + system token, and the
- *  background Notion board integration in BOTH directions — so a dead token, a stalled read sync or
- *  a write-back that has quietly stopped maintaining the 🤖 columns is visible without opening
- *  Settings or reading server logs. Which line to show is decided by `buildStatusLines`; this
- *  component only paints. Polls ~hourly. */
+/** Always-visible health indicator in the sidebar footer: every Meta connection (one per Business
+ *  Manager), and the background Notion board integration in BOTH directions — so a dead token, a
+ *  stalled read sync or a write-back that has quietly stopped maintaining the 🤖 columns is visible
+ *  without opening Settings or reading server logs. Which line to show is decided by
+ *  `buildStatusLines`; this component only paints. Polls ~hourly. */
 export function MetaStatus() {
   const { data, isLoading } = useQuery({
     queryKey: ["meta-health"],

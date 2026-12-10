@@ -1,9 +1,9 @@
-import { sql, desc, eq } from "drizzle-orm";
+import { sql, eq } from "drizzle-orm";
 import { db, schema } from "@/db/client";
 import { requireAdmin } from "./auth";
 import { getRecentSyncEvents, getServiceHealth, type ServiceHealth } from "@/sync/state";
 import { BACKFILL_DAYS, BREAKDOWN_BACKFILL_DAYS } from "@/sync/cycle";
-import { normalizeTier, type AccessTier } from "@/meta/rate-limit";
+import { connectionHealth, type ConnectionHealth } from "@/lib/meta-connections";
 
 export interface DatasetProgress {
   remainingChunks: number; // 90-day chunk-advances left to reach the retention floor
@@ -26,12 +26,9 @@ export interface SyncStatusView {
   accounts: { total: number; structured: number; insighted: number; errored: number };
   refresh: { lastAt: string | null; oldestAt: string | null };
   backfill: { insights: DatasetProgress; breakdown: DatasetProgress };
-  rateLimit: {
-    eventsLast24h: number;
-    tokenValid: boolean | null;
-    tokenCheckedAt: string | null;
-    tier: AccessTier | null;
-  };
+  rateLimit: { eventsLast24h: number };
+  /** One per Business Manager: token verdict, access tier and last pass, each independent. */
+  connections: ConnectionHealth[];
   notion: ServiceHealth | null;
   /** Health of the daily write-back that maintains the board's auto-updated daily-budget column. */
   notionBudget: ServiceHealth | null;
@@ -103,19 +100,11 @@ export async function fetchSyncStatus(): Promise<SyncStatusView> {
     FROM sync_state WHERE last_insights_sync IS NOT NULL
   `)) as unknown as { last: Date | null; oldest: Date | null }[];
 
-  const [insights, breakdown, events, token, errorRows] = await Promise.all([
+  const [insights, breakdown, events, connections, errorRows] = await Promise.all([
     backfillProgress("insights:%", BACKFILL_DAYS),
     backfillProgress("breakdown:%", BREAKDOWN_BACKFILL_DAYS),
     getRecentSyncEvents(25),
-    db
-      .select({
-        valid: schema.tokenHealth.isValid,
-        at: schema.tokenHealth.checkedAt,
-        tier: schema.tokenHealth.tier,
-      })
-      .from(schema.tokenHealth)
-      .orderBy(desc(schema.tokenHealth.checkedAt))
-      .limit(1),
+    connectionHealth(),
     db.select().from(schema.syncState).where(eq(schema.syncState.status, "error")),
   ]);
 
@@ -138,12 +127,8 @@ export async function fetchSyncStatus(): Promise<SyncStatusView> {
       oldestAt: r?.oldest ? new Date(r.oldest).toISOString() : null,
     },
     backfill: { insights, breakdown },
-    rateLimit: {
-      eventsLast24h: events.filter((e) => e.at.getTime() >= dayAgo).length,
-      tokenValid: token[0]?.valid ?? null,
-      tokenCheckedAt: token[0]?.at ? token[0].at.toISOString() : null,
-      tier: normalizeTier(token[0]?.tier ?? null),
-    },
+    rateLimit: { eventsLast24h: events.filter((e) => e.at.getTime() >= dayAgo).length },
+    connections,
     notion,
     notionBudget,
     events: events.map((e) => ({

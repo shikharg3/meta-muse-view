@@ -114,14 +114,19 @@ export async function syncStructure(client: InsightsClient, accountId: string): 
   }
 }
 
-/** Enumerate the BM's owned ad accounts and upsert them; returns the account ids. */
-export async function syncAccounts(client: InsightsClient, businessId: string): Promise<string[]> {
-  const accts = await client.getAccounts(businessId);
-  const ids: string[] = [];
+/**
+ * Enumerate the ad accounts assigned to this client's system user and upsert them. Returns each id
+ * with the BM that owns it, when Meta exposes `business` — the input `resolveOwners` decides by.
+ */
+export async function syncAccounts(
+  client: InsightsClient,
+): Promise<{ id: string; businessId: string | null }[]> {
+  const accts = await client.getAccounts();
+  const seen: { id: string; businessId: string | null }[] = [];
   for (const a of accts) {
     const id = String(a.id);
-    ids.push(id);
     const business = (a.business ?? null) as { id?: unknown; name?: unknown } | null;
+    seen.push({ id, businessId: business ? str(business.id) : null });
     const vals = {
       id,
       name: reqStr(a.name, id),
@@ -143,5 +148,5 @@ export async function syncAccounts(client: InsightsClient, businessId: string): 
       .values(vals)
       .onConflictDoUpdate({ target: schema.accounts.id, set: vals });
   }
-  return ids;
+  return seen;
 }

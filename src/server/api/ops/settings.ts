@@ -3,13 +3,17 @@ import { resetAndResync as resetAndResyncImpl, triggerSync } from "@/server/fns/
 import {
   fetchSettings,
   runNotionSync,
-  runTestConnection,
   saveChatForm,
-  saveCredentialsFormData,
   saveNotionForm,
   saveTelegramForm,
   verifyTelegramChat,
 } from "@/server/fns/settings";
+import {
+  deleteMetaConnectionById,
+  fetchMetaConnections,
+  saveMetaConnectionForm,
+  testMetaConnectionById,
+} from "@/server/fns/meta-connections";
 import { defineOp } from "../registry";
 
 /**
@@ -18,10 +22,11 @@ import { defineOp } from "../registry";
  * Every delegate calls `requireAdmin()` itself, so authorisation is unchanged by the move — the
  * wrappers these replace carried none.
  *
- * Secrets (`appSecret`, `token`) are write-only from the UI: the delegate keeps the stored value
- * when the field is blank or absent (`src/server/fns/settings.ts:157-158`). They therefore stay
- * optional here, and the schemas must not default an absent secret to `""` — that would still be
- * treated as "keep", but it would make the wire shape claim the client sent a secret it did not.
+ * Secrets (`appSecret`, `token`) are write-only from the UI: on an update the delegate keeps the
+ * stored value when the field is blank or absent (`saveConnection` in `src/lib/meta-connections.ts`).
+ * They therefore stay optional here, and the schemas must not default an absent secret to `""` —
+ * that would still be treated as "keep", but it would make the wire shape claim the client sent a
+ * secret it did not.
  *
  * Required text fields are plain `z.string()` rather than `.min(1)`: the delegates decide what a
  * blank value means (`saveNotionForm` returns `{ok:false}` for an unparseable board URL, an empty
@@ -35,24 +40,46 @@ export const getSettings = defineOp({
   handler: () => fetchSettings(),
 });
 
-export const saveCredentialsForm = defineOp({
-  name: "saveCredentialsForm",
+/** Every Meta connection (one per Business Manager), with its health. Secrets never leave. */
+export const listMetaConnections = defineOp({
+  name: "listMetaConnections",
+  mode: "read",
+  handler: () => fetchMetaConnections(),
+});
+
+/** Create (no `id`) or update one connection. Refusals return `{ok:false,error}`. */
+export const saveMetaConnection = defineOp({
+  name: "saveMetaConnection",
   mode: "write",
   input: z.object({
+    id: z.string().optional(),
+    label: z.string(),
+    bmId: z.string(),
     appId: z.string(),
     appSecret: z.string().optional(),
     token: z.string().optional(),
-    businessId: z.string(),
-    /** Comma-separated; the delegate splits, trims and drops blanks. */
+    apiVersion: z.string().optional(),
+    /** Comma/space separated; blank = every account assigned to the system user. */
     accountIds: z.string(),
+    enabled: z.boolean(),
   }),
-  handler: (input) => saveCredentialsFormData(input),
+  handler: (input) => saveMetaConnectionForm(input),
 });
 
-export const testConnection = defineOp({
-  name: "testConnection",
+/** Remove a connection; its accounts keep their history and stop refreshing. */
+export const deleteMetaConnection = defineOp({
+  name: "deleteMetaConnection",
   mode: "write",
-  handler: () => runTestConnection(),
+  input: z.object({ id: z.string().min(1) }),
+  handler: (input) => deleteMetaConnectionById(input),
+});
+
+/** Check a saved connection with Meta and record the verdict. `write`: it updates token health. */
+export const testMetaConnection = defineOp({
+  name: "testMetaConnection",
+  mode: "write",
+  input: z.object({ id: z.string().min(1) }),
+  handler: (input) => testMetaConnectionById(input),
 });
 
 /** Wipes all synced data (keeps credentials) and starts a full backfill resync. */

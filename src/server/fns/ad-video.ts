@@ -1,6 +1,6 @@
 import { eq, sql } from "drizzle-orm";
 import { db, schema } from "@/db/client";
-import { getCredentials } from "@/lib/credentials";
+import { getConnection } from "@/lib/meta-connections";
 import { MetaAuthError, MetaClient } from "@/meta/client";
 import type { GraphNode } from "@/meta/types";
 import { specVideoId } from "@/server/creative";
@@ -129,12 +129,14 @@ export async function fetchAdVideo(input: { adId: string }): Promise<AdVideo> {
   const [row] = await db
     .select({
       accountId: schema.ads.accountId,
+      connectionId: schema.accounts.connectionId,
       videoId: schema.adCreatives.videoId,
       videoData: videoDataSql,
       feedVideos: feedVideosSql,
     })
     .from(schema.ads)
     .leftJoin(schema.adCreatives, eq(schema.adCreatives.id, schema.ads.creativeId))
+    .leftJoin(schema.accounts, eq(schema.accounts.id, schema.ads.accountId))
     .where(eq(schema.ads.id, input.adId));
 
   const base = { adId: input.adId, accountId: row?.accountId ?? null, videoId: null };
@@ -149,14 +151,20 @@ export async function fetchAdVideo(input: { adId: string }): Promise<AdVideo> {
   const cached = cache.get(videoId);
   if (cached && cached.expires > Date.now()) return { ...base, videoId, ...cached.video };
 
-  const creds = await getCredentials();
-  if (!creds) return { ...base, videoId, ...noSource("No Meta credentials are configured.") };
+  // The video is readable only with the token of the BM that holds the ad's account.
+  const conn = row.connectionId ? await getConnection(row.connectionId) : null;
+  if (!conn)
+    return {
+      ...base,
+      videoId,
+      ...noSource("No Meta connection reads this ad's account."),
+    };
   const client = new MetaClient(
     {
-      appId: creds.appId,
-      appSecret: creds.appSecret,
-      token: creds.token,
-      version: creds.apiVersion,
+      appId: conn.appId,
+      appSecret: conn.appSecret,
+      token: conn.token,
+      version: conn.apiVersion,
     },
     // Someone is waiting on this: one rate-limit retry, not the sync's five minutes-long backoffs.
     // No `fieldStore` either — a field refused for one video must not be blocklisted for the sync.
