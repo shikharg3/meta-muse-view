@@ -383,7 +383,8 @@ export async function fetchAccounts(w: DateWindow): Promise<AdAccount[]> {
     return {
       id: a.id,
       name: a.name,
-      currency: a.currency,
+      currency: "USD",
+      billingCurrency: a.currency,
       status: accountStatus(a.status),
       ...k,
       spark: sparkById.get(a.id) ?? [],

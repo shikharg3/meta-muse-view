@@ -1,7 +1,8 @@
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { db, schema } from "@/db/client";
 import type { InsightRow, InsightsClient } from "@/meta/types";
 import { isZeroedInsightRow, normalizeInsightRow, PROMOTED_FIELD } from "@/meta/insights";
+import { FxUnavailableError, normalizeCurrency, scaleMoney, usdRates } from "@/lib/fx";
 import {
   ATTRIBUTION_WINDOWS,
   CORE_METRICS,
@@ -83,8 +84,16 @@ export async function syncInsightsRange(
     Boolean(excluded[entityId]) ||
     Boolean(row.campaign_id && excluded[String(row.campaign_id)]) ||
     Boolean(row.adset_id && excluded[String(row.adset_id)]);
+  // Meta reports in the account's billing currency; every row is stored in USD at its own day's rate.
+  const [account] = await db
+    .select({ currency: schema.accounts.currency })
+    .from(schema.accounts)
+    .where(eq(schema.accounts.id, accountId));
+  const currency = normalizeCurrency(account?.currency);
   // Long ranges are chunked so each request stays within Meta's per-call data limits.
   for (const window of chunkRange(since, until)) {
+    // Rates first: an unreachable rate source fails the window before any Meta call is spent on it.
+    const usd = await usdRates(currency, window.since, window.until);
     // Request every metric in compatible groups, merged by (entity, date) so each daily row carries
     // the full metric set. The merged row is stored in `raw`; high-value metrics are promoted.
     const byKey = new Map<string, InsightRow>();
@@ -211,12 +220,22 @@ export async function syncInsightsRange(
         );
       }
     }
+    let unpriced = 0;
     for (const [key, merged] of byKey) {
       if (unrepaired.has(key)) continue;
       const entityId =
         level === "account" ? accountId : String(merged[ID_FIELD[level]] ?? accountId);
       if (isExcludedRow(merged, entityId)) continue;
-      const base = normalizeInsightRow(merged, level, entityId, accountId);
+      let rate: number;
+      try {
+        rate = usd(String(merged.date_start));
+      } catch (e) {
+        // A day with no published rate keeps what is stored rather than landing unconverted.
+        if (!(e instanceof FxUnavailableError)) throw e;
+        unpriced++;
+        continue;
+      }
+      const base = normalizeInsightRow(merged, level, entityId, accountId, { currency, rate });
       const win = attributionWindows ? winMap.get(key) : undefined;
       // When not capturing windows (backfill), omit the columns so an older chunk never nulls out
       // the windowed data a recent refresh wrote for overlapping dates.
@@ -224,7 +243,8 @@ export async function syncInsightsRange(
         ? {
             ...base,
             actionsByWindow: win?.actions ?? null,
-            actionValuesByWindow: win?.action_values ?? null,
+            actionValuesByWindow:
+              win?.action_values == null ? null : scaleMoney(win.action_values, rate),
           }
         : base;
       await db
@@ -240,6 +260,11 @@ export async function syncInsightsRange(
         });
       written++;
     }
+    if (unpriced > 0)
+      console.warn(
+        `[insights] ${accountId} ${level} ${window.since}..${window.until}: ${unpriced} rows ` +
+          `left as stored — no ${currency}→USD rate for their day`,
+      );
   }
   return written;
 }

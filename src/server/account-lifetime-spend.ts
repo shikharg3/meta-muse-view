@@ -2,7 +2,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { db, schema } from "@/db/client";
 
 /**
- * Lifetime spend per ad account for DISPLAY, in minor units, taken from our own daily records.
+ * Lifetime spend per ad account for DISPLAY, in USD cents, taken from our own daily records.
  *
  * ## Why `accounts.amount_spent` cannot answer this
  *
@@ -38,7 +38,7 @@ export async function lifetimeSpendByAccount(accountIds?: string[]): Promise<Map
     .select({
       id: schema.accounts.id,
       reported: schema.accounts.amountSpent,
-      // Scaled to minor units inside the query: `insights_daily.spend` is major-unit double
+      // Scaled to cents inside the query: `insights_daily.spend` is major-unit double
       // precision, and summing hundreds of them in JS before scaling reintroduces the float error at
       // the point the two figures are compared.
       recorded: sql<number>`coalesce(round(sum(${schema.insightsDaily.spend}) * 100), 0)`,
@@ -62,7 +62,7 @@ export async function lifetimeSpendByAccount(accountIds?: string[]): Promise<Map
 }
 
 /**
- * Lifetime spend for one account, in minor units: our recorded total, floored at Meta's counter.
+ * Lifetime spend for one account, in USD cents: our recorded total, floored at Meta's counter.
  *
  * Our daily rows are the real answer — one row per (level, entity, date), never rewritten downwards,
  * so they cannot silently reset. Meta's counter acts only as a floor, for the case where insights

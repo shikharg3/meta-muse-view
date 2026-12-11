@@ -224,6 +224,7 @@ export const getAccountHealth: AgentTool = {
         .select({
           id: schema.accounts.id,
           spendCap: schema.accounts.spendCap,
+          capKey: sql<string | null>`${schema.accounts.raw}->>'spend_cap'`,
           amountSpent: schema.accounts.amountSpent,
         })
         .from(schema.accounts),
@@ -274,6 +275,7 @@ export const getAccountHealth: AgentTool = {
         client: a.client,
         status: a.status,
         spendCap: f?.spendCap ?? null,
+        capKey: f?.capKey ?? (f?.spendCap == null ? null : String(f.spendCap)),
         amountSpent: f?.amountSpent ?? null,
         spend7d: Number(s?.spend7d ?? 0),
         spendYesterday: Number(s?.spendYesterday ?? 0),

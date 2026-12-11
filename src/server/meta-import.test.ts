@@ -66,13 +66,35 @@ test("each conversion is stored under ONE alias, so readers that take the first 
   const plan = planImport({
     csv: csv("2026-10-01,123456789,Ext,111,Camp A,211,Set A1,,,10,1000,800,20,15,4"),
   });
-  const row = insightRowsOf(plan).find((r) => r.level === "adset")!;
+  const row = insightRowsOf(plan, () => 1).find((r) => r.level === "adset")!;
   expect(row.actions).toEqual([
     { action_type: "omni_complete_registration", value: "4" },
     { action_type: "link_click", value: "15" },
   ]);
   expect(row.raw.adset_id).toBe("211");
   expect(row.raw.campaign_id).toBe("111");
+});
+
+test("a file in another currency is stored in USD at each day's rate, Meta's spend kept beside it", () => {
+  const plan = planImport({
+    csv: [
+      HEADER.replace("(USD)", "(INR)"),
+      "2026-10-01,123456789,Ext,111,Camp A,211,Set A1,,,930,1000,800,20,15,4",
+      "2026-10-02,123456789,Ext,111,Camp A,211,Set A1,,,1860,1000,800,20,15,4",
+    ].join("\n"),
+  });
+  expect(plan.errors).toEqual([]);
+  expect(plan.currency).toBe("INR");
+  const rate = (d: string) => (d === "2026-10-01" ? 1 / 93 : 1 / 186);
+  const rows = insightRowsOf(plan, rate).filter((r) => r.level === "adset");
+  for (const r of rows) {
+    expect(r.spend).toBeCloseTo(10, 10);
+    expect(Number(r.raw.spend)).toBeCloseTo(10, 10);
+    expect(r.cpc).toBeCloseTo(0.5, 10); // $10 over 20 clicks
+    expect(r.sourceCurrency).toBe("INR");
+    expect(r.fxRate).toBe(rate(r.date));
+  }
+  expect(rows.map((r) => r.spendLocal)).toEqual([930, 1860]);
 });
 
 test("a parent row in the file wins over the sum of its children, and a mismatch is flagged", () => {

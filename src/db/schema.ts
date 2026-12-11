@@ -16,6 +16,12 @@ import {
 import { sql } from "drizzle-orm";
 import type { CheckinStatus, PromptState } from "@/lib/checkin";
 
+/**
+ * Every money column in this database is USD — see `src/lib/fx.ts`. `currency` is the account's
+ * Meta BILLING currency (what Meta reports, and what each figure was converted from), not the unit
+ * of any stored amount. `amount_spent`, `balance` and `spend_cap` are USD cents; `raw` keeps Meta's
+ * own figures in the billing currency's minor units.
+ */
 export const accounts = pgTable("accounts", {
   id: text("id").primaryKey(),
   name: text("name").notNull(),
@@ -40,6 +46,8 @@ export const accounts = pgTable("accounts", {
   syncedAt: timestamp("synced_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
+// Budget and bid columns here and on `ad_sets` / `ads` are USD cents (`src/lib/fx.ts`); `raw` keeps
+// Meta's figures in the account currency.
 export const campaigns = pgTable("campaigns", {
   id: text("id").primaryKey(),
   accountId: text("account_id").notNull(),
@@ -159,6 +167,12 @@ export const insightsDaily = pgTable(
     inlinePostEngagement: bigint("inline_post_engagement", { mode: "number" }),
     fullViewImpressions: bigint("full_view_impressions", { mode: "number" }),
     fullViewReach: bigint("full_view_reach", { mode: "number" }),
+    // What the money in this row was converted from: the account's billing currency, the USD per
+    // unit applied, and Meta's own spend before conversion. Every other original figure is the
+    // stored one divided by `fx_rate`. Null only on rows written before the conversion existed.
+    sourceCurrency: text("source_currency"),
+    fxRate: doublePrecision("fx_rate"),
+    spendLocal: doublePrecision("spend_local"),
     syncedAt: timestamp("synced_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
@@ -185,6 +199,10 @@ export const insightsBreakdownDaily = pgTable(
     reach: bigint("reach", { mode: "number" }).notNull().default(0),
     dims: jsonb("dims"),
     raw: jsonb("raw"),
+    // As on `insights_daily`.
+    sourceCurrency: text("source_currency"),
+    fxRate: doublePrecision("fx_rate"),
+    spendLocal: doublePrecision("spend_local"),
     syncedAt: timestamp("synced_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
@@ -215,10 +233,31 @@ export const importBatches = pgTable(
     // Insight rows written per level, e.g. {"account": 14, "campaign": 28, "adset": 28, "ad": 56}.
     rowsByLevel: jsonb("rows_by_level").notNull(),
     spend: doublePrecision("spend").notNull(),
+    // The upload's own currency and spend total in it; `spend` is the USD it was stored as.
+    currency: text("currency"),
+    spendLocal: doublePrecision("spend_local"),
     uploadedBy: text("uploaded_by").notNull(),
     uploadedAt: timestamp("uploaded_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index("import_batches_account_idx").on(t.accountId, t.uploadedAt)],
+);
+
+/**
+ * USD per one unit of `currency` for each calendar day (`src/lib/fx.ts`). A weekend or holiday
+ * carries the last published rate, named in `rate_date`. Only settled days are stored: a day whose
+ * rate a later publication could still replace is resolved in memory and fetched again.
+ */
+export const fxRates = pgTable(
+  "fx_rates",
+  {
+    currency: text("currency").notNull(),
+    date: date("date").notNull(),
+    usdPerUnit: doublePrecision("usd_per_unit").notNull(),
+    rateDate: date("rate_date").notNull(),
+    source: text("source").notNull(),
+    fetchedAt: timestamp("fetched_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.currency, t.date] })],
 );
 
 export const syncState = pgTable("sync_state", {

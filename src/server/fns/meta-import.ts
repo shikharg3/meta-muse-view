@@ -3,6 +3,7 @@ import { and, desc, eq, gte, inArray, isNull, lte, ne, sql } from "drizzle-orm";
 import { getRequestHost } from "@tanstack/react-start/server";
 import { z } from "zod";
 import { db, schema } from "@/db/client";
+import { usdRates } from "@/lib/fx";
 import { env } from "@/lib/env";
 import { isImportHost } from "@/lib/import-host";
 import { effectiveAccountIds } from "@/sync/jobs/clients";
@@ -56,7 +57,7 @@ export interface ImportPreview {
     impressions: number;
     results: number;
   }[];
-  /** Imported rows already stored for this account and date range, which a commit replaces. */
+  /** Imported rows already stored for this account and date range, which a commit replaces (USD). */
   replaces: { rows: number; spend: number } | null;
   fileSha256: string;
 }
@@ -67,12 +68,14 @@ export interface ImportCommitResult {
   dateFrom: string;
   dateTo: string;
   rowsByLevel: Record<ImportLevel, number>;
+  /** USD, as stored. */
   spend: number;
 }
 
 export interface ImportedAccountSummary {
   id: string;
   name: string;
+  /** Billing currency; `spend` here and on each batch is USD. */
   currency: string;
   dateFrom: string | null;
   dateTo: string | null;
@@ -289,9 +292,16 @@ export async function commitMetaImport(input: ImportOptions): Promise<ImportComm
   const dateFrom = plan.dateFrom!;
   const dateTo = plan.dateTo!;
   const batchId = randomUUID();
-  const spend = round2(
+  // The file is in `plan.currency`; it is stored in USD at each day's rate. A day without a rate
+  // refuses the whole upload here, before anything is written. A plan with errors is refused, with
+  // its own reasons, inside the transaction below.
+  const rows = plan.errors.length
+    ? []
+    : insightRowsOf(plan, await usdRates(plan.currency, dateFrom, dateTo));
+  const spendLocal = round2(
     plan.insights.reduce((n, r) => (r.level === "account" ? n + r.m.spend : n), 0),
   );
+  const spend = round2(rows.reduce((n, r) => (r.level === "account" ? n + r.spend : n), 0));
 
   await db.transaction(async (tx) => {
     // Re-validated inside the transaction: the preview the operator approved may be minutes old.
@@ -389,7 +399,7 @@ export async function commitMetaImport(input: ImportOptions): Promise<ImportComm
           lte(schema.insightsDaily.date, dateTo),
         ),
       );
-    for (const part of chunks(insightRowsOf(plan))) {
+    for (const part of chunks(rows)) {
       await tx.insert(schema.insightsDaily).values(part.map((r) => ({ ...r, syncedAt: now })));
     }
 
@@ -402,15 +412,18 @@ export async function commitMetaImport(input: ImportOptions): Promise<ImportComm
       dateTo,
       rowsByLevel: plan.rowsByLevel,
       spend,
+      currency: plan.currency,
+      spendLocal,
       uploadedBy: me.email,
       uploadedAt: now,
     });
   });
 
-  const rows = Object.values(plan.rowsByLevel).reduce((a, b) => a + b, 0);
+  const written = Object.values(plan.rowsByLevel).reduce((a, b) => a + b, 0);
   await audit(
     "import.csv",
-    `${accountId} ${dateFrom}..${dateTo}: ${rows} insight rows, ${spend} ${plan.currency}` +
+    `${accountId} ${dateFrom}..${dateTo}: ${written} insight rows, ${spend} USD` +
+      (plan.currency === "USD" ? "" : ` (${spendLocal} ${plan.currency})`) +
       (opts.fileName ? ` (${opts.fileName})` : ""),
   );
   return { batchId, accountId, dateFrom, dateTo, rowsByLevel: plan.rowsByLevel, spend };

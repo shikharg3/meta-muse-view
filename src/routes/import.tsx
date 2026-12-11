@@ -287,8 +287,9 @@ function ImportPage() {
                 <div className="flex-1 min-w-0">
                   <div className="text-sm font-semibold truncate">{a.name}</div>
                   <div className="font-mono text-[11px] text-muted-foreground">
-                    {a.id} · {a.currency} · {a.dateFrom ? `${a.dateFrom} … ${a.dateTo}` : "no rows"}{" "}
-                    · {fmtCurrency(a.spend, a.currency, 2)}
+                    {a.id} · billed in {a.currency} ·{" "}
+                    {a.dateFrom ? `${a.dateFrom} … ${a.dateTo}` : "no rows"} ·{" "}
+                    {fmtCurrency(a.spend, "USD", 2)}
                   </div>
                 </div>
                 <button
@@ -331,7 +332,7 @@ function ImportPage() {
                         {b.dateFrom} … {b.dateTo}
                       </td>
                       <td className="py-1.5 text-right font-mono">
-                        {fmtCurrency(b.spend, a.currency, 2)}
+                        {fmtCurrency(b.spend, "USD", 2)}
                       </td>
                       <td className="py-1.5 text-right font-mono">
                         {fmtNumber(Object.values(b.rowsByLevel).reduce((x, y) => x + y, 0))}
@@ -383,7 +384,7 @@ function PreviewPanel({ p }: { p: ImportPreview }) {
       {p.replaces && (
         <p className="text-xs text-amber-500">
           Replaces {fmtNumber(p.replaces.rows)} rows already imported in this range (
-          {fmtCurrency(p.replaces.spend, currency, 2)} spend).
+          {fmtCurrency(p.replaces.spend, "USD", 2)} spend).
         </p>
       )}
       {p.account && (

@@ -1,3 +1,4 @@
+import { convertInsightRow } from "@/lib/fx";
 import type { InsightRow } from "./types";
 
 type ActionArr = { action_type: string; value: string }[] | undefined;
@@ -49,14 +50,26 @@ export interface NormalizedInsight {
   inlinePostEngagement: number | null;
   fullViewImpressions: number | null;
   fullViewReach: number | null;
+  /** The account's billing currency every money field above was converted from. */
+  sourceCurrency: string;
+  /** USD per unit of `sourceCurrency` applied to this row (1 for a USD account). */
+  fxRate: number;
+  /** Meta's own spend, in `sourceCurrency`. */
+  spendLocal: number;
 }
 
+/**
+ * One merged Meta insight row as an `insights_daily` row, every money figure — the promoted columns
+ * and `raw` alike — in USD at `fx.rate` (`src/lib/fx.ts`).
+ */
 export function normalizeInsightRow(
-  row: InsightRow,
+  metaRow: InsightRow,
   level: string,
   entityId: string,
   accountId: string,
+  fx: { currency: string; rate: number },
 ): NormalizedInsight {
+  const row = convertInsightRow(metaRow, fx.rate);
   return {
     level,
     entityId,
@@ -86,6 +99,9 @@ export function normalizeInsightRow(
     inlinePostEngagement: numOrNull(row.inline_post_engagement),
     fullViewImpressions: numOrNull(row.full_view_impressions),
     fullViewReach: numOrNull(row.full_view_reach),
+    sourceCurrency: fx.currency,
+    fxRate: fx.rate,
+    spendLocal: n(metaRow.spend),
   };
 }
 
@@ -96,6 +112,7 @@ export function normalizeInsightRow(
  */
 export const PROMOTED_FIELD = {
   spend: "spend",
+  spendLocal: "spend",
   impressions: "impressions",
   reach: "reach",
   clicks: "clicks",

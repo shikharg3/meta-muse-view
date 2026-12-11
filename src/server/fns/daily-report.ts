@@ -76,7 +76,6 @@ export async function fetchDailyEngagementRows(
     db
       .select({
         id: schema.accounts.id,
-        currency: schema.accounts.currency,
         status: schema.accounts.status,
         disableReason: schema.accounts.disableReason,
         spendCap: schema.accounts.spendCap,
@@ -126,7 +125,6 @@ export async function fetchDailyEngagementRows(
       a.id,
       {
         id: a.id,
-        currency: a.currency,
         status: accountStatus(a.status),
         // The canonical delivery test, not a status comparison: an exhausted prepaid cap stops
         // delivery while the account keeps reporting ACTIVE.
@@ -136,7 +134,7 @@ export async function fetchDailyEngagementRows(
           amountSpent: a.amountSpent,
         }),
         disableReason: disableReasonLabel(a.disableReason),
-        // Kept in the map for its currency; `engagementDelivery` ignores it for health.
+        // Kept in the map so `engagementDelivery` can recognise it and leave it out of health.
         imported: imported.has(a.id),
       },
     ]),

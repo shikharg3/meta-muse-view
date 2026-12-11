@@ -27,7 +27,7 @@ import {
   AUTO_MARKER,
   GEO_COLUMN,
   AUTO_GEO_COLUMN,
-  geoSkipReason,
+  rowSkipReason,
   planGeo,
   AUTO_FUNDS_COLUMN,
   FUNDS_COLUMN,
@@ -489,20 +489,18 @@ test("the geo column cannot collide with the human `Geo's` brief", () => {
   expect(GEO_COLUMN).toContain(String(PACE_DAYS));
 });
 
-test("geo skips what it cannot attribute, but never for currency", () => {
+test("a row is skipped only when its campaigns cannot be attributed", () => {
   const ok = { ambiguous: false, accountIds: ["act_1"], syncedAccountIds: ["act_1"] };
-  expect(geoSkipReason(ok)).toBeNull();
-  expect(geoSkipReason({ ...ok, ambiguous: true })).toBe(
+  expect(rowSkipReason(ok)).toBeNull();
+  expect(rowSkipReason({ ...ok, ambiguous: true })).toBe(
     "campaigns on a shared account could not be split by name",
   );
-  expect(geoSkipReason({ ambiguous: false, accountIds: [], syncedAccountIds: [] })).toBe(
+  expect(rowSkipReason({ ambiguous: false, accountIds: [], syncedAccountIds: [] })).toBe(
     "no ad accounts on this row",
   );
-  expect(geoSkipReason({ ...ok, syncedAccountIds: [] })).toBe(
+  expect(rowSkipReason({ ...ok, syncedAccountIds: [] })).toBe(
     "row's ad accounts are not visible to the Meta token",
   );
-  // The dollar columns refuse a non-USD row because they sum money across accounts. This cascade
-  // takes no currency argument at all: a share needs no FX rate, so a EUR row still gets a geo cell.
 });
 
 const usOnly: GeoSpend[] = [{ type: "country", value: "US", spend: 1000 }];

@@ -1,5 +1,6 @@
-import { inArray } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { db, schema } from "@/db/client";
+import { FxUnavailableError, latestUsdRate, minorToUsdCents, normalizeCurrency } from "@/lib/fx";
 import type { GraphNode, InsightsClient } from "@/meta/types";
 import { NODE_FIELDS } from "@/meta/fieldsets";
 import {
@@ -18,6 +19,12 @@ const big = (v: unknown): number | null => {
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 };
+/** A Meta minor-unit amount in the account currency, as the USD cents it is stored in. */
+type ToUsdCents = (v: unknown) => number | null;
+const usdCentsAt =
+  (currency: string, rate: number): ToUsdCents =>
+  (v) =>
+    minorToUsdCents(big(v), currency, rate);
 const ts = (v: unknown): Date | null => {
   if (v == null) return null;
   const d = new Date(String(v));
@@ -38,6 +45,14 @@ function meta(node: GraphNode) {
 }
 
 export async function syncStructure(client: InsightsClient, accountId: string): Promise<void> {
+  // Budgets and bids arrive in the account currency's minor units; they are stored as USD cents at
+  // today's rate (`raw` keeps Meta's figures). No rate fails the account before any Meta call.
+  const [account] = await db
+    .select({ currency: schema.accounts.currency })
+    .from(schema.accounts)
+    .where(eq(schema.accounts.id, accountId));
+  const currency = normalizeCurrency(account?.currency);
+  const usdCents = usdCentsAt(currency, await latestUsdRate(currency));
   // Full field sets (the client drops fields this token can't read); everything lands in `raw`.
   // Heavy nodes are paged smaller so Meta doesn't 500 with "reduce the amount of data".
   const campaigns = await client.getChildren(accountId, "campaigns", NODE_FIELDS.campaign, {
@@ -64,9 +79,9 @@ export async function syncStructure(client: InsightsClient, accountId: string): 
       accountId,
       name: reqStr(c.name, String(c.id)),
       objective: str(c.objective),
-      dailyBudget: big(c.daily_budget),
-      lifetimeBudget: big(c.lifetime_budget),
-      budgetRemaining: big(c.budget_remaining),
+      dailyBudget: usdCents(c.daily_budget),
+      lifetimeBudget: usdCents(c.lifetime_budget),
+      budgetRemaining: usdCents(c.budget_remaining),
       bidStrategy: str(c.bid_strategy),
       buyingType: str(c.buying_type),
       startTime: ts(c.start_time),
@@ -95,11 +110,11 @@ export async function syncStructure(client: InsightsClient, accountId: string): 
       name: reqStr(s.name, String(s.id)),
       optimizationGoal: str(s.optimization_goal),
       billingEvent: str(s.billing_event),
-      bidAmount: big(s.bid_amount),
+      bidAmount: usdCents(s.bid_amount),
       bidStrategy: str(s.bid_strategy),
-      dailyBudget: big(s.daily_budget),
-      lifetimeBudget: big(s.lifetime_budget),
-      budgetRemaining: big(s.budget_remaining),
+      dailyBudget: usdCents(s.daily_budget),
+      lifetimeBudget: usdCents(s.lifetime_budget),
+      budgetRemaining: usdCents(s.budget_remaining),
       startTime: ts(s.start_time),
       endTime: ts(s.end_time),
       createdTime: ts(s.created_time),
@@ -129,7 +144,7 @@ export async function syncStructure(client: InsightsClient, accountId: string): 
       adSetId: reqStr(a.adset_id, ""),
       name: reqStr(a.name, String(a.id)),
       creativeId: creativeId(a),
-      bidAmount: big(a.bid_amount),
+      bidAmount: usdCents(a.bid_amount),
       createdTime: ts(a.created_time),
       updatedTime: ts(a.updated_time),
       trackingSpecs: jsonOf(a.tracking_specs),
@@ -158,18 +173,38 @@ export async function syncAccounts(
 ): Promise<{ id: string; businessId: string | null }[]> {
   const accts = await client.getAccounts();
   const seen: { id: string; businessId: string | null }[] = [];
+  const rates = new Map<string, number | null>();
   for (const a of accts) {
     const id = String(a.id);
     const business = (a.business ?? null) as { id?: unknown; name?: unknown } | null;
     seen.push({ id, businessId: business ? str(business.id) : null });
+    const currency = normalizeCurrency(str(a.currency));
+    if (!rates.has(currency)) {
+      try {
+        rates.set(currency, await latestUsdRate(currency));
+      } catch (e) {
+        // One currency without a rate must not stop every other account in the BM from listing.
+        if (!(e instanceof FxUnavailableError)) throw e;
+        console.error(`[structure] ${e.message}; its accounts keep their stored balances`);
+        rates.set(currency, null);
+      }
+    }
+    const rate = rates.get(currency) ?? null;
+    const usdCents = rate === null ? null : usdCentsAt(currency, rate);
+    const spendCap = big(a.spend_cap);
     const vals = {
       id,
       name: reqStr(a.name, id),
-      currency: reqStr(a.currency, "USD"),
+      currency,
       status: str(a.account_status),
-      amountSpent: big(a.amount_spent),
-      balance: big(a.balance),
-      spendCap: big(a.spend_cap),
+      // Money as USD cents. Without a rate the columns are left out, so the stored figures stand.
+      ...(usdCents && {
+        amountSpent: usdCents(a.amount_spent),
+        balance: usdCents(a.balance),
+        // A cap of exactly one minor unit is how Meta marks a BLOCKED account (`canDeliver`, the
+        // agent's `funding`), in any currency; converted, it would read as an ordinary tiny cap.
+        spendCap: spendCap === 1 ? 1 : usdCents(spendCap),
+      }),
       timezoneName: str(a.timezone_name),
       disableReason: big(a.disable_reason),
       businessId: business ? str(business.id) : null,

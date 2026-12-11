@@ -73,7 +73,7 @@ function AccountDetail() {
       </Link>
       <PageHeader
         title={account.name}
-        description={`${account.id} · ${account.currency} · ${account.status.toLowerCase()}`}
+        description={`${account.id} · billed in ${account.billingCurrency} · ${account.status.toLowerCase()}`}
       >
         <StatusPill status={account.status} />
       </PageHeader>

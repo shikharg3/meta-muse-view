@@ -157,18 +157,15 @@ export function targetDailyBudget(notionBudget: number | null): number | null {
  *  a 1-cent cap on blocked accounts, so a bare `> 0` test would let those through. */
 const HEADROOM_MIN_USD = 1;
 
-/** The columns are denominated in dollars; another currency cannot be summed in without an FX rate. */
-const COLUMN_CURRENCY = "USD";
-
 /** Notion allows ~3 requests/second. Writes are sequential and paced under that. */
 const WRITE_GAP_MS = 350;
 
 export interface AccountDelivery {
   /** Meta `account_status`, raw as stored (numeric code or mapped label). */
   status: string | null;
-  /** Lifetime spend ceiling in minor units; null/0 = uncapped. */
+  /** Lifetime spend ceiling in USD cents; null/0 = uncapped. */
   spendCap: number | null;
-  /** Lifetime spend to date in minor units. */
+  /** Lifetime spend to date in USD cents. */
   amountSpent: number | null;
 }
 
@@ -245,7 +242,7 @@ export interface AttributedCampaign {
   id: string;
   accountId: string;
   name: string;
-  dailyBudget: number | null; // account minor units (cents)
+  dailyBudget: number | null; // USD cents
   lifetimeBudget: number | null;
   /** `effective_status === "ACTIVE"`. */
   active: boolean;
@@ -255,7 +252,7 @@ export interface AttributedCampaign {
 
 export interface ActiveAdSet {
   campaignId: string;
-  dailyBudget: number | null; // account minor units (cents)
+  dailyBudget: number | null; // USD cents
 }
 
 export interface DailyBudgetSum {
@@ -585,14 +582,12 @@ export function planDestinations(input: {
 }
 
 /**
- * Why a row's geo cannot be derived, or null when it can.
+ * Why a row's derived columns (money and geo alike) cannot be computed, or null when they can.
  *
- * Deliberately NOT the cascade the dollar columns use. That one also refuses a foreign account
- * currency (`COLUMN_CURRENCY`), because summing money across currencies needs an FX rate. A
- * percentage split does not, so a row whose accounts are denominated elsewhere still gets a cell —
- * and currency is therefore absent from this signature rather than merely unused in it.
+ * One cascade for every column: two columns describing the same row must not drift into two
+ * vocabularies.
  */
-export function geoSkipReason(input: {
+export function rowSkipReason(input: {
   ambiguous: boolean;
   accountIds: string[];
   syncedAccountIds: string[];
@@ -623,7 +618,7 @@ export function planGeo(input: {
   rows: GeoSpend[];
   /** Spend over the same window and the same campaigns, from `insights_daily`. Null = no window. */
   windowSpend: number | null;
-  /** Why the row cannot be derived, from `geoSkipReason`; null when it can. */
+  /** Why the row cannot be derived, from `rowSkipReason`; null when it can. */
   skip: string | null;
 }): TextPlan {
   const { status, current, rows, windowSpend, skip } = input;
@@ -837,7 +832,6 @@ export async function syncNotionDailyBudgets(
       db
         .select({
           id: schema.accounts.id,
-          currency: schema.accounts.currency,
           status: schema.accounts.status,
           spendCap: schema.accounts.spendCap,
           amountSpent: schema.accounts.amountSpent,
@@ -889,7 +883,6 @@ export async function syncNotionDailyBudgets(
         .from(schema.ads),
     ]);
 
-  const currencyOf = new Map(accountRows.map((a) => [a.id, a.currency]));
   const deliverable = new Set(accountRows.filter((a) => canDeliver(a)).map((a) => a.id));
   const accountById = new Map(accountRows.map((a) => [a.id, a]));
   // CSV-imported accounts carry spend but no account status or spend cap, so they count toward every
@@ -1299,29 +1292,17 @@ export async function syncNotionDailyBudgets(
             (g) => g.page,
           ),
         });
-        const synced = row.accountIds.filter((a) => currencyOf.has(a));
-        // Shared with the geo column, which is why these three reasons live in `geoSkipReason`: two
-        // columns describing the same row must not drift into two vocabularies. The currency refusal
-        // below is deliberately NOT shared — these columns sum money across accounts and need an FX
-        // rate, while a percentage split does not.
-        const geoReason = geoSkipReason({
+        const synced = row.accountIds.filter((a) => accountById.has(a));
+        const skip = rowSkipReason({
           ambiguous: ambiguous.has(row.pageId),
           accountIds: row.accountIds,
           syncedAccountIds: synced,
         });
         let sum: DailyBudgetSum | null = null;
         let spend: number | null = null;
-        let skip: string | null = geoReason;
         if (!skip) {
-          const foreign = [
-            ...new Set(mine.map((c) => currencyOf.get(c.accountId) ?? COLUMN_CURRENCY)),
-          ].filter((cur) => cur !== COLUMN_CURRENCY);
-          if (foreign.length > 0)
-            skip = `account currency ${foreign.join("/")} cannot be summed into a ${COLUMN_CURRENCY} column`;
-          else {
-            sum = sumDailyBudget(mine, activeAdSetRows);
-            spend = avgDailySpend(mine.reduce((n, c) => n + (spendByCampaign.get(c.id) ?? 0), 0));
-          }
+          sum = sumDailyBudget(mine, activeAdSetRows);
+          spend = avgDailySpend(mine.reduce((n, c) => n + (spendByCampaign.get(c.id) ?? 0), 0));
         }
 
         // Projection: money FUNDED into the row's ad accounts — their lifetime spend cap minus their
@@ -1359,14 +1340,11 @@ export async function syncNotionDailyBudgets(
         }
 
         // Geo comes from the row's OWN attributed campaigns over the same engagement-clamped window
-        // as the pace figures, so the two can never describe different periods. It uses `geoReason`
-        // rather than `skip`: `skip` may by now hold the foreign-currency refusal, which has no
-        // bearing on a percentage split. `paceTotal` above is unusable for the same reason plus one
-        // more — it is computed only when `skip` is null, and over a broader account-derived id set
-        // than `mine`.
+        // as the pace figures, so the two can never describe different periods. `paceTotal` above is
+        // unusable here: it is computed over a broader account-derived id set than `mine`.
         let geoRows: GeoSpend[] = [];
         let geoWindowSpend: number | null = null;
-        if (!geoReason && pw) {
+        if (!skip && pw) {
           const mineIds = mine.map((c) => c.id);
           [geoRows, geoWindowSpend] = await Promise.all([
             geoOf(mineIds, pw.from, until),
@@ -1378,7 +1356,7 @@ export async function syncNotionDailyBudgets(
           current: row.geoCurrent,
           rows: geoRows,
           windowSpend: geoWindowSpend,
-          skip: geoReason,
+          skip,
         });
 
         const remaining = budgetRemaining(row.notionBudget, spentSinceStart);

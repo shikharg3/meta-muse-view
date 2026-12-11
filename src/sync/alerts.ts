@@ -185,8 +185,13 @@ export interface AccountAlertRow {
   client: string;
   /** Meta `account_status`, raw as stored. */
   status: string | null;
-  /** Lifetime prepaid ceiling in MINOR units; null/0 = uncapped. */
+  /** Lifetime prepaid ceiling in USD cents; null/0 = uncapped. */
   spendCap: number | null;
+  /**
+   * Meta's own spend cap as it reported it (billing currency). Keys the low-funds alert: the USD
+   * figure above moves with the exchange rate, which must not read as a top-up.
+   */
+  capKey: string | null;
   amountSpent: number | null;
   spend7d: number;
   spendYesterday: number;
@@ -244,7 +249,7 @@ export function classifyAccount(row: AccountAlertRow, yesterday: string): Accoun
       accountId: row.id,
       accountName: name,
       // Keyed by the cap: a top-up moves the cap, so the next drain alerts again.
-      dedupe: `low_funds:${row.id}:${cap}`,
+      dedupe: `low_funds:${row.id}:${row.capKey ?? cap}`,
       message: `${label} - $${remaining.toFixed(2)} remaining`,
       severity: remaining <= 0 ? "critical" : "warning",
       metric: remaining,
@@ -274,6 +279,7 @@ interface RawAccountAlertRow {
   client: string;
   status: string | null;
   spend_cap: number | null;
+  spend_cap_meta: string | null;
   amount_spent: number | null;
   spend7d: number;
   spend_yesterday: number;
@@ -321,6 +327,7 @@ export async function detectAccountAlerts(
       WHERE level = 'account' AND date = ${yesterday}::date GROUP BY entity_id
     )
     SELECT a.id, a.name, o.name AS client, a.status, a.spend_cap, a.amount_spent,
+           a.raw->>'spend_cap' AS spend_cap_meta,
            coalesce(s7.v, 0) AS spend7d, coalesce(sy.v, 0) AS spend_yesterday
     FROM accounts a
     JOIN owner o ON o.acct = a.id
@@ -345,6 +352,7 @@ export async function detectAccountAlerts(
       client: r.client,
       status: r.status,
       spendCap: r.spend_cap == null ? null : Number(r.spend_cap),
+      capKey: r.spend_cap_meta ?? (r.spend_cap == null ? null : String(r.spend_cap)),
       amountSpent: r.amount_spent == null ? null : Number(r.amount_spent),
       spend7d: Number(r.spend7d),
       spendYesterday: Number(r.spend_yesterday),

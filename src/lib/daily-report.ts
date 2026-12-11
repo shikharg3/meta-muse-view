@@ -29,7 +29,6 @@ export const MAX_ATTEMPTS = 5;
 /** An ad account as the roll-up needs it. `disableReason` is already humanised. */
 export interface ReportAccount {
   id: string;
-  currency: string;
   status: AccountStatus;
   /**
    * `canDeliver()`: status ACTIVE *and* prepaid headroom left.
@@ -53,7 +52,7 @@ export interface ReportCampaign {
   accountId: string;
   clientId: string | null;
   clientName: string | null;
-  /** Spend over the reported day, major units, in the ACCOUNT's currency. */
+  /** Spend over the reported day, USD major units (ingestion converts every account to USD). */
   spend: number;
   /** Objective-aware result count over the reported day. */
   results: number;
@@ -61,12 +60,6 @@ export interface ReportCampaign {
   resultLabel: string;
   /** `effective_status === "ACTIVE"` right now. */
   active: boolean;
-}
-
-/** Spend in one currency. Kept separate because this codebase has no FX conversion. */
-export interface CurrencySpend {
-  currency: string;
-  amount: number;
 }
 
 /** A result count under one label. Several entries means the engagement mixes objectives. */
@@ -93,13 +86,8 @@ export interface AccountHealth {
 export interface EngagementRow {
   clientId: string;
   name: string;
-  /** Per currency, descending by amount. One entry in the normal single-currency case. */
-  spend: CurrencySpend[];
-  /**
-   * Sum of every currency's amount. ORDERING ONLY — it adds unlike units, so it must never be
-   * rendered. Mixed-currency engagements are rare and this keeps the sort total.
-   */
-  sortSpend: number;
+  /** Yesterday's spend in USD, rounded to cents. */
+  spend: number;
   /** Descending by count; a single entry when every campaign shares an objective. */
   results: ResultTally[];
   health: AccountHealth;
@@ -276,23 +264,18 @@ export function aggregateEngagements(
   }
   const rows: EngagementRow[] = [];
   for (const [clientId, g] of groups) {
-    const byCurrency = new Map<string, number>();
+    let total = 0;
     const accountIds = new Set<string>();
     for (const c of g.campaigns) {
       accountIds.add(c.accountId);
-      const currency = accounts.get(c.accountId)?.currency ?? "USD";
-      byCurrency.set(currency, (byCurrency.get(currency) ?? 0) + c.spend);
+      total += c.spend;
     }
-    const spend = [...byCurrency]
-      // Rounded per currency, not on the sum: cents-level float drift otherwise shows up as a
-      // trailing 0.01 that will not reconcile against Meta's own per-day figure.
-      .map(([currency, amount]) => ({ currency, amount: Math.round(amount * 100) / 100 }))
-      .sort((a, b) => b.amount - a.amount || a.currency.localeCompare(b.currency, "en"));
     rows.push({
       clientId,
       name: g.name,
-      spend,
-      sortSpend: spend.reduce((n, s) => n + s.amount, 0),
+      // Rounded: cents-level float drift otherwise shows up as a trailing 0.01 that will not
+      // reconcile against Meta's own per-day figure.
+      spend: Math.round(total * 100) / 100,
       results: collapseResults(g.campaigns),
       health: engagementDelivery(accountIds, accounts),
       campaignCount: g.campaigns.length,
@@ -304,5 +287,5 @@ export function aggregateEngagements(
   // rather than one that follows Map insertion (i.e. whatever order Postgres returned).
   return rows
     .filter(isReportable)
-    .sort((a, b) => b.sortSpend - a.sortSpend || a.name.localeCompare(b.name, "en"));
+    .sort((a, b) => b.spend - a.spend || a.name.localeCompare(b.name, "en"));
 }

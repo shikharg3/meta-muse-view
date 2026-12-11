@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { runCycle, runBackfillCycle } from "./cycle";
 import { purgeExcluded } from "./exclusions";
+import { convertLegacyFx } from "./fx-legacy";
 import {
   runDailyCheckin,
   remindUnanswered,
@@ -194,6 +195,18 @@ if (process.argv.includes("--purge-exclusions")) {
     })
     .catch((e) => {
       console.error("[purge] failed:", e);
+      process.exit(1);
+    });
+} else if (process.argv.includes("--convert-fx")) {
+  // The cycle's legacy USD conversion on demand, e.g. to watch it finish before restarting the
+  // service. Stop `meta-sync` first (single-instance — see above). Idempotent.
+  convertLegacyFx()
+    .then((r) => {
+      console.log("[fx]", JSON.stringify(r));
+      process.exit(0);
+    })
+    .catch((e) => {
+      console.error("[fx] failed:", e);
       process.exit(1);
     });
 } else if (process.argv.includes("--once")) {

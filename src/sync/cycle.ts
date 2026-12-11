@@ -20,6 +20,7 @@ import { syncClients } from "./jobs/clients";
 import { syncNotionDailyBudgets } from "./jobs/notion-budget";
 import { syncEdges, syncActivities, syncLeadForms } from "./jobs/objects";
 import { purgeExcluded } from "./exclusions";
+import { convertLegacyFx } from "./fx-legacy";
 import {
   markSync,
   recordTokenHealth,
@@ -412,6 +413,17 @@ export async function runCycle(opts: { full?: boolean; force?: boolean } = {}): 
     // completions — a 4h full pass must not license a second sweep the moment it ends.
     await recordServiceHealth(CYCLE_START_SERVICE, true, opts.full ? "full" : "core");
     await recordServiceHealth(CYCLE_SERVICE, true, opts.full ? "full: running" : "core: running");
+    // Before any sync write: rows stored in a billing currency are converted to USD first, or this
+    // pass would merge USD fields into them (`convertLegacyFx`). A no-op once nothing is left. A
+    // failure (rate source down) is logged and retried next cycle; a row the hourly pass converts
+    // meanwhile is whole again after the next daily full pass, which replaces every field.
+    try {
+      const fx = await convertLegacyFx();
+      if (fx.accounts || fx.unpriced)
+        console.log("[sync] legacy USD conversion:", JSON.stringify(fx));
+    } catch (e) {
+      console.error("[sync] legacy USD conversion failed:", e);
+    }
     // Notion client board first: independent of Meta credentials and non-fatal.
     try {
       const n = await syncClients();

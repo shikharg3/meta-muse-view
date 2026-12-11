@@ -1,3 +1,4 @@
+import type { UsdRate } from "@/lib/fx";
 import { EVENT_MEMBERS } from "./agg";
 import { CUSTOM_EVENT_RESULTS } from "./creative";
 
@@ -788,18 +789,26 @@ function actionList(
   return out.length ? out : null;
 }
 
-/** Every `insights_daily` row the plan writes, shaped like `normalizeInsightRow`'s output. */
-export function insightRowsOf(plan: ImportPlan) {
+/**
+ * Every `insights_daily` row the plan writes, shaped like `normalizeInsightRow`'s output: money in
+ * USD at each day's rate from `usd` (the file is in `plan.currency`), Meta-named fields in `raw`.
+ * Throws `FxUnavailableError` for a day without a rate — an import is all or nothing.
+ */
+export function insightRowsOf(plan: ImportPlan, usd: UsdRate) {
   const accountId = plan.accountId!;
   const adById = new Map(plan.ads.map((a) => [a.id, a]));
   const campaignOfAdSet = new Map(plan.adSets.map((s) => [s.id, s.campaignId]));
   return plan.insights.map((r) => {
     const { m } = r;
+    const rate = usd(r.date);
+    const spendLocal = round2(m.spend);
+    const spend = spendLocal * rate;
     const counts = { ...m.counts };
     if (m.linkClicks > 0) counts["Link clicks"] = m.linkClicks;
     const actions = actionList(counts);
-    const actionValues = actionList(m.values);
-    const purchaseValue = m.values.Purchases ?? 0;
+    const values = Object.fromEntries(Object.entries(m.values).map(([k, v]) => [k, v * rate]));
+    const actionValues = actionList(values);
+    const purchaseValue = values.Purchases ?? 0;
     const ad = r.level === "ad" ? adById.get(r.entityId) : undefined;
     const adSetId = r.level === "adset" ? r.entityId : ad?.adSetId;
     const campaignId =
@@ -809,17 +818,17 @@ export function insightRowsOf(plan: ImportPlan) {
       entityId: r.entityId,
       date: r.date,
       accountId,
-      spend: round2(m.spend),
+      spend,
       impressions: m.impressions,
       reach: m.reach,
       clicks: m.clicks,
       inlineLinkClicks: m.linkClicks,
       ctr: div(m.clicks, m.impressions) * 100,
-      cpc: div(m.spend, m.clicks),
-      cpm: div(m.spend, m.impressions) * 1000,
+      cpc: div(spend, m.clicks),
+      cpm: div(spend, m.impressions) * 1000,
       conversions: m.counts.Purchases ?? 0,
       conversionValues: purchaseValue,
-      purchaseRoas: div(purchaseValue, m.spend),
+      purchaseRoas: div(purchaseValue, spend),
       actions,
       actionValues,
       // Meta-named fields, so report columns that read `raw` resolve exactly as for synced rows.
@@ -833,7 +842,7 @@ export function insightRowsOf(plan: ImportPlan) {
         ad_id: ad?.id,
         date_start: r.date,
         date_stop: r.date,
-        spend: String(round2(m.spend)),
+        spend: String(spend),
         impressions: String(m.impressions),
         reach: String(m.reach),
         clicks: String(m.clicks),
@@ -842,6 +851,9 @@ export function insightRowsOf(plan: ImportPlan) {
         action_values: actionValues ?? undefined,
       },
       frequency: m.reach > 0 ? m.impressions / m.reach : null,
+      sourceCurrency: plan.currency,
+      fxRate: rate,
+      spendLocal,
     };
   });
 }

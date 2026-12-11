@@ -197,6 +197,7 @@ const row = (over: Partial<AccountAlertRow> = {}): AccountAlertRow => ({
   client: "wildcasino.ag",
   status: "1",
   spendCap: 500000, // $5,000 cap
+  capKey: "500000",
   amountSpent: 100000, // $1,000 spent → $4,000 remaining
   spend7d: 2000,
   spendYesterday: 400,
@@ -233,8 +234,22 @@ test("low funds fires at the threshold, keyed by cap so a top-up re-arms it", ()
   // A dollar more headroom is not yet an alert.
   expect(kinds(row({ amountSpent: 500000 - (ALERT_LOW_FUNDS_USD + 1) * 100 }))).toEqual([]);
   // Topping up moves the cap, so the key changes and the next drain alerts again.
-  const toppedUp = row({ spendCap: 900000, amountSpent: 900000 - 5000 });
+  const toppedUp = row({ spendCap: 900000, capKey: "900000", amountSpent: 900000 - 5000 });
   expect(classifyAccount(toppedUp, YDAY)[0].dedupe).toBe("low_funds:act_1:900000");
+});
+
+test("an exchange-rate move on a foreign-currency cap does not re-arm low funds", () => {
+  // ₹4,65,000 cap stored as USD cents at two different days' rates: same Meta cap, same alert.
+  const monday = classifyAccount(
+    row({ spendCap: 500000, capKey: "46500000", amountSpent: 495000 }),
+    YDAY,
+  );
+  const tuesday = classifyAccount(
+    row({ spendCap: 501200, capKey: "46500000", amountSpent: 496200 }),
+    YDAY,
+  );
+  expect(monday[0].dedupe).toBe("low_funds:act_1:46500000");
+  expect(tuesday[0].dedupe).toBe(monday[0].dedupe);
 });
 
 test("an exhausted account reports low funds but NOT no-spend — the cause is already explained", () => {

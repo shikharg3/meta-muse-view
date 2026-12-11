@@ -1,6 +1,8 @@
+import { eq } from "drizzle-orm";
 import { db, schema } from "@/db/client";
-import type { InsightsClient } from "@/meta/types";
+import type { InsightRow, InsightsClient } from "@/meta/types";
 import { pickAction, DEFAULT_CONVERSION_TYPE } from "@/meta/insights";
+import { convertInsightRow, FxUnavailableError, normalizeCurrency, usdRates } from "@/lib/fx";
 import { trailingRange, chunkRange, type Level } from "./insights";
 import { MetaAuthError, MetaCircuitOpenError } from "@/meta/client";
 import { accountIsExcludedOnly, loadExclusions } from "../exclusions";
@@ -94,6 +96,14 @@ export async function syncBreakdowns(
     ...(idField ? [idField] : []),
     ...(level === "adset" || level === "ad" ? ["campaign_id"] : []),
   ];
+  // Stored in USD at each day's rate, like `insights_daily`. Loaded once for the whole range, so an
+  // unreachable rate source fails here instead of as one skipped group after another.
+  const [account] = await db
+    .select({ currency: schema.accounts.currency })
+    .from(schema.accounts)
+    .where(eq(schema.accounts.id, accountId));
+  const currency = normalizeCurrency(account?.currency);
+  const usd = await usdRates(currency, since, until);
 
   let written = 0;
   for (const group of opts.groups) {
@@ -108,10 +118,20 @@ export async function syncBreakdowns(
           fields,
           use_unified_attribution_setting: true,
         });
-        for (const r of rows) {
-          const rec = r as Record<string, unknown>;
+        let unpriced = 0;
+        for (const metaRow of rows) {
+          const rec = metaRow as Record<string, unknown>;
           const entityId = idField ? String(rec[idField] ?? accountId) : accountId;
           if (excluded[entityId] || excluded[String(rec.campaign_id ?? "")]) continue;
+          let rate: number;
+          try {
+            rate = usd(metaRow.date_start);
+          } catch (e) {
+            if (!(e instanceof FxUnavailableError)) throw e;
+            unpriced++; // the stored row stands rather than landing unconverted
+            continue;
+          }
+          const r: InsightRow = convertInsightRow(metaRow, rate);
           const dims: Record<string, string> = {};
           for (const dim of group) dims[dim] = dimLabel(rec[dim]);
           const v = {
@@ -129,6 +149,9 @@ export async function syncBreakdowns(
             conversions: pickAction(r.actions, DEFAULT_CONVERSION_TYPE),
             conversionValues: pickAction(r.action_values, DEFAULT_CONVERSION_TYPE),
             raw: r,
+            sourceCurrency: currency,
+            fxRate: rate,
+            spendLocal: n(metaRow.spend),
           };
           await db
             .insert(schema.insightsBreakdownDaily)
@@ -145,6 +168,11 @@ export async function syncBreakdowns(
             });
           written++;
         }
+        if (unpriced > 0)
+          console.warn(
+            `[breakdowns] ${accountId} ${level} ${breakdownType} ${window.since}..${window.until}: ` +
+              `${unpriced} rows left as stored — no ${currency}→USD rate for their day`,
+          );
       }
     } catch (e) {
       if (e instanceof MetaAuthError || e instanceof MetaCircuitOpenError) throw e; // must abort

@@ -11,7 +11,7 @@ import { fmtCurrency } from "./format";
 // Generic "Thu 13 Aug" formatter. It lives in the check-in's render module rather than beside the
 // other formatters, but importing it beats a second copy that can drift.
 import { dayLabel } from "./checkin-render";
-import type { AccountHealth, CurrencySpend, EngagementRow } from "./daily-report";
+import type { AccountHealth, EngagementRow } from "./daily-report";
 
 /** Telegram's hard per-message ceiling. A longer `text` is rejected outright, not truncated. */
 export const TELEGRAM_TEXT_LIMIT = 4096;
@@ -24,19 +24,6 @@ export const TELEGRAM_TEXT_LIMIT = 4096;
  * the real header is never wider than the budget the packer assumed.
  */
 const COUNTER_RESERVE = " (99/99)".length;
-
-/**
- * Spend across an engagement's accounts, joined by `+` when they hold different currencies.
- *
- * There is no FX rate anywhere in this codebase, so unlike currencies are NEVER summed — a
- * `$800.00 + €300.00` line is honest where a single number would be invented. Two decimals, unlike
- * the dashboard's whole-dollar display: this is a single day's figure.
- */
-function spendText(spend: CurrencySpend[]): string {
-  return spend.length === 0
-    ? fmtCurrency(0, "USD", 2)
-    : spend.map((s) => fmtCurrency(s.amount, s.currency, 2)).join(" + ");
-}
 
 const HEALTH_BADGE = {
   ACTIVE: "✅",
@@ -60,8 +47,10 @@ function healthText(h: AccountHealth): string {
 }
 
 /**
- * One engagement line. The healthy badge is appended with a plain space rather than the ` · `
- * separator so the common case reads as a tick on the end of the sentence instead of a fourth field.
+ * One engagement line. Spend is USD like every stored money value, with two decimals (unlike the
+ * dashboard's whole dollars) because this is a single day's figure. The healthy badge is appended
+ * with a plain space rather than the ` · ` separator so the common case reads as a tick on the end
+ * of the sentence instead of a fourth field.
  */
 function engagementLine(index: number, row: EngagementRow): string {
   const health = healthText(row.health);
@@ -69,7 +58,7 @@ function engagementLine(index: number, row: EngagementRow): string {
   const results = row.results
     .map((r) => `${r.count.toLocaleString("en-US")} ${r.label}`)
     .join(", ");
-  return `${index}. ${row.name} — ${spendText(row.spend)} · ${results}${tail}`;
+  return `${index}. ${row.name} — ${fmtCurrency(row.spend, "USD", 2)} · ${results}${tail}`;
 }
 
 /**
@@ -80,15 +69,10 @@ function engagementLine(index: number, row: EngagementRow): string {
  * be phrased as though it were.
  */
 function totalLine(rows: EngagementRow[]): string {
-  const byCurrency = new Map<string, number>();
-  for (const r of rows)
-    for (const s of r.spend)
-      byCurrency.set(s.currency, (byCurrency.get(s.currency) ?? 0) + s.amount);
-  const totals = [...byCurrency]
-    .map(([currency, amount]) => ({ currency, amount: Math.round(amount * 100) / 100 }))
-    .sort((a, b) => b.amount - a.amount || a.currency.localeCompare(b.currency, "en"));
+  // Re-rounded: summing already-rounded figures still drifts by float error.
+  const total = Math.round(rows.reduce((n, r) => n + r.spend, 0) * 100) / 100;
   const noun = rows.length === 1 ? "engagement" : "engagements";
-  return `Total: ${spendText(totals)} across ${rows.length} ${noun}`;
+  return `Total: ${fmtCurrency(total, "USD", 2)} across ${rows.length} ${noun}`;
 }
 
 /**

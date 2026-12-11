@@ -53,7 +53,7 @@ export interface ClientAccountRow {
   hasData: boolean;
   status: AccountStatus | null; // Meta account_status; null = account not in the current BM sync
   disableReason: string | null; // human-readable Meta disable_reason; null when active/unknown
-  amountSpent: number | null; // lifetime spend (account currency, minor units)
+  amountSpent: number | null; // lifetime spend (USD cents)
 }
 
 /**

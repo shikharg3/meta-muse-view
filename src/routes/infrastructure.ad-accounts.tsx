@@ -350,7 +350,17 @@ function InfraAdAccountsPage() {
                 <tr key={r.id} className="hover:bg-accent/40 transition-colors">
                   <td className="px-5 py-3 font-medium">{r.label ?? r.synced?.name ?? r.id}</td>
                   <td className="px-3 py-3">
-                    <CopyId id={r.id} />
+                    <div className="flex items-center gap-1.5">
+                      <CopyId id={r.id} />
+                      {r.synced && (
+                        <span
+                          className="text-[10px] font-mono text-muted-foreground"
+                          title="Meta billing currency (figures are shown in USD)"
+                        >
+                          {r.synced.billingCurrency}
+                        </span>
+                      )}
+                    </div>
                   </td>
                   <td className="px-3 py-3">
                     <LiveStatus synced={r.synced} />

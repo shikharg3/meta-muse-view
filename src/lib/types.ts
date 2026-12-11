@@ -31,7 +31,10 @@ export type AdStatus =
 export interface AdAccount {
   id: string;
   name: string;
+  /** Unit of every money field on this record — always "USD" (ingestion converts to USD). */
   currency: string;
+  /** The account's Meta billing currency (e.g. "INR"). A fact about the account, not a unit. */
+  billingCurrency: string;
   status: AccountStatus;
   spend: number;
   impressions: number;
