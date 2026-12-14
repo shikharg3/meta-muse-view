@@ -48,7 +48,7 @@ import type {
   KpiDeltas,
   TrendPoint,
 } from "@/lib/types";
-import { isCycleRunning } from "@/sync/cycle";
+import { isSyncRunning } from "@/sync/cycle";
 import { requireAdmin } from "./auth";
 import { hasVideoSql } from "./ad-video";
 
@@ -1543,7 +1543,7 @@ export async function fetchBusinessSummary(): Promise<{
     businesses,
     accountCount: num(counted?.count),
     lastSyncAt: last && !Number.isNaN(last.getTime()) ? last.toISOString() : null,
-    syncRunning: isCycleRunning(),
+    syncRunning: await isSyncRunning(),
   };
 }
 

@@ -82,14 +82,14 @@ export const testMetaConnection = defineOp({
   handler: (input) => testMetaConnectionById(input),
 });
 
-/** Wipes all synced data (keeps credentials) and starts a full backfill resync. */
+/** Wipes all synced data (keeps credentials) and asks the meta-sync worker for a full resync. */
 export const resetAndResync = defineOp({
   name: "resetAndResync",
   mode: "write",
   handler: () => resetAndResyncImpl(),
 });
 
-/** Kicks a fresh core refresh (headline metrics) from Meta in the background; no wipe. */
+/** Asks the meta-sync worker for a core refresh (headline metrics) within seconds; no wipe. */
 export const syncNow = defineOp({
   name: "syncNow",
   mode: "write",

@@ -13,6 +13,9 @@ import {
   recordObservedTier,
   recordServiceHealth,
   getServiceHealth,
+  requestSync,
+  hasSyncRequest,
+  takeSyncRequest,
 } from "./state";
 import type { InsightsClient } from "@/meta/types";
 
@@ -133,4 +136,19 @@ test("service health round-trips and upserts one row per service", async () => {
   expect(h?.ok).toBe(true);
   expect(h?.note).toBeNull();
   expect(await getServiceHealth("other")).toBeNull(); // distinct service is independent
+});
+
+test("sync requests coalesce into one row, a full one wins, and a claim empties the queue", async () => {
+  expect(await takeSyncRequest()).toBeNull();
+  await requestSync("core");
+  expect(await hasSyncRequest()).toBe(true);
+  // A reset's full resync asked for while "Sync now" waits must not be downgraded to core, and a
+  // later core must not downgrade the full.
+  await requestSync("full");
+  await requestSync("core");
+  expect(await takeSyncRequest()).toBe("full");
+  expect(await hasSyncRequest()).toBe(false);
+  expect(await takeSyncRequest()).toBeNull();
+  await requestSync("core");
+  expect(await takeSyncRequest()).toBe("core");
 });

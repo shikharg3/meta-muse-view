@@ -8,7 +8,7 @@ import {
 } from "@/lib/credentials";
 import { TelegramClient } from "@/telegram/client";
 import { DEFAULT_CHAT_MODEL, DEFAULT_CHAT_EFFORT } from "@/lib/chat-options";
-import { isCycleRunning } from "@/sync/cycle";
+import { isSyncRunning } from "@/sync/cycle";
 import { syncClients } from "@/sync/jobs/clients";
 import { syncNotionDailyBudgets } from "@/sync/jobs/notion-budget";
 import { parseNotionDbId } from "@/notion/client";
@@ -62,7 +62,7 @@ export async function fetchSettings(): Promise<SettingsView> {
           errors: states.filter((s) => s.status === "error").length,
         }
       : null,
-    syncRunning: isCycleRunning(),
+    syncRunning: await isSyncRunning(),
     notion: {
       configured: Boolean(cred?.notionTokenEnc && cred?.notionDbId),
       dbId: cred?.notionDbId ?? "",

@@ -82,8 +82,8 @@ function Settings() {
       const r = await resetAndResync();
       setResetMsg(
         r.syncStarted
-          ? "Data wiped — full resync running in background."
-          : "Data wiped — a sync was already running; it will repopulate.",
+          ? "Data wiped — the sync worker starts a full resync within seconds."
+          : "Data wiped — a sync was already running; the full resync follows it.",
       );
     } catch (e) {
       setResetMsg(`Reset failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -99,8 +99,8 @@ function Settings() {
       const r = await syncNow();
       setSyncMsg(
         r.started
-          ? "Sync started — pulling the latest from Meta in the background."
-          : "A sync is already running.",
+          ? "Sync requested — the sync worker starts it within seconds."
+          : "A sync is already running or queued.",
       );
     } catch (e) {
       setSyncMsg(`Sync failed: ${e instanceof Error ? e.message : String(e)}`);
