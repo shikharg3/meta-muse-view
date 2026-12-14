@@ -10,6 +10,7 @@ import {
   refreshAccountIds,
   runCycle,
   isSyncRunning,
+  msSinceCycleStart,
   MIN_CYCLE_GAP_MS,
 } from "./cycle";
 import {
@@ -234,4 +235,25 @@ test("isSyncRunning reads the worker's pass and the request queue, not this proc
   expect(await isSyncRunning()).toBe(false);
   await recordServiceHealth("sync-cycle", false, "core: failed — boom");
   expect(await isSyncRunning()).toBe(false);
+});
+
+test("msSinceCycleStart measures the start stamp, falling back to the legacy start-or-finish row", async () => {
+  await db.execute(sql`truncate table service_health, meta_connections cascade`);
+  expect(await msSinceCycleStart()).toBeNull();
+  const ago = (min: number) => new Date(Date.now() - min * 60_000);
+  // Only the legacy row: its age is the clock a restarted worker resumes its schedule from.
+  await recordServiceHealth("sync-cycle", true, "core: completed");
+  await db
+    .update(schema.serviceHealth)
+    .set({ checkedAt: ago(20) })
+    .where(eq(schema.serviceHealth.service, "sync-cycle"));
+  expect(Math.round((await msSinceCycleStart())! / 60_000)).toBe(20);
+  // The start stamp wins: the legacy row is rewritten at the END of a pass, and resuming from it
+  // would push the next refresh a whole pass later than the replaced worker had it.
+  await recordServiceHealth("sync-cycle-start", true, "core");
+  await db
+    .update(schema.serviceHealth)
+    .set({ checkedAt: ago(35) })
+    .where(eq(schema.serviceHealth.service, "sync-cycle-start"));
+  expect(Math.round((await msSinceCycleStart())! / 60_000)).toBe(35);
 });

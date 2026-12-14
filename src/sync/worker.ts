@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { runCycle, runBackfillCycle } from "./cycle";
+import { runCycle, runBackfillCycle, msSinceCycleStart } from "./cycle";
 import { hasSyncRequest, takeSyncRequest } from "./state";
 import { purgeExcluded } from "./exclusions";
 import { convertLegacyFx } from "./fx-legacy";
@@ -292,17 +292,26 @@ if (process.argv.includes("--purge-exclusions")) {
         });
         if (pruned) console.log(`[sync] pruned ${pruned} unexported report draft(s)`);
       }
-      // The backfill is skipped with it. If the cooldown just decided it is too soon to talk to
-      // Meta, that applies to history too — otherwise a run of deploys still grants each restart a
-      // fresh hour-long backfill budget, which is most of the traffic the refresh cooldown saves.
-      if (ran) {
-        // Backfill until the next hour, but ALWAYS at least BACKFILL_MIN_MS — unless a manual
-        // request arrives, which a human is waiting on; the backfill resumes after that pass.
-        await runBackfillCycle(
-          Math.max(due, Date.now() + BACKFILL_MIN_MS),
-          () => requestPending,
-        ).catch((e) => console.error("[sync] backfill failed:", e));
+      // The cooldown skipped this tick: the worker restarted (a deploy) within MIN_CYCLE_GAP_MS of a
+      // cycle the process it replaced had started. Waiting an hour from HERE left the worker idle —
+      // no refresh and no backfill — for up to an hour after every deploy. Instead it resumes the
+      // schedule that process was on: the next refresh an hour after that cycle started, and the
+      // backfill until then. That is exactly the slot the replaced process would have spent, so a
+      // run of restarts neither adds sweeps nor hands each restart a fresh hour of backfill.
+      if (!ran) {
+        const since = await msSinceCycleStart().catch((e) => {
+          console.error("[sync] cycle clock read failed; next refresh in an hour:", e);
+          return null;
+        });
+        if (since !== null) due = t0 - since + HOUR_MS;
       }
+      // Backfill until the next refresh. After a refresh that ran, ALWAYS at least BACKFILL_MIN_MS,
+      // so a slow pass cannot starve history; after a skip, only the resumed slot. Either way a
+      // manual request stops it, as a human is waiting on that; the backfill resumes after it.
+      await runBackfillCycle(
+        ran ? Math.max(due, Date.now() + BACKFILL_MIN_MS) : due,
+        () => requestPending,
+      ).catch((e) => console.error("[sync] backfill failed:", e));
     }
   })();
 }
