@@ -391,6 +391,20 @@ const CYCLE_SERVICE = "sync-cycle";
 const CYCLE_START_SERVICE = "sync-cycle-start";
 
 /**
+ * Milliseconds since the last cycle started, in this process or a previous one; null when none
+ * ever has. The cooldown below measures this, and the worker resumes its schedule from it after a
+ * restart (`worker.ts`).
+ *
+ * Falls back to the legacy key: on the first run after `sync-cycle-start` was introduced it does
+ * not exist yet, and treating "no row" as "no cooldown" would fire a sweep the instant the worker
+ * restarts — the exact hazard the floor exists to prevent. The legacy row is start-or-finish, so
+ * the fallback can only ever under-report the gap, i.e. err towards skipping.
+ */
+export async function msSinceCycleStart(): Promise<number | null> {
+  return (await msSinceLastCycle(CYCLE_START_SERVICE)) ?? (await msSinceLastCycle(CYCLE_SERVICE));
+}
+
+/**
  * One full sync cycle (token health → per-account structure/insights/breakdowns).
  * Re-entrant safe within a process: overlapping calls are skipped. Only the `meta-sync` worker
  * calls it — the web servers queue a request for it (`requestSync`) instead of running one, so
@@ -405,12 +419,7 @@ export async function runCycle(opts: { full?: boolean; force?: boolean } = {}): 
     return false;
   }
   if (!opts.force) {
-    // Falls back to the legacy key: on the first run after this change `sync-cycle-start` does not
-    // exist yet, and treating "no row" as "no cooldown" would fire a sweep the instant the worker
-    // restarts — the exact hazard the floor exists to prevent. The legacy row is start-or-finish,
-    // so the fallback can only ever under-report the gap, i.e. err towards skipping.
-    const since =
-      (await msSinceLastCycle(CYCLE_START_SERVICE)) ?? (await msSinceLastCycle(CYCLE_SERVICE));
+    const since = await msSinceCycleStart();
     if (since !== null && since < MIN_CYCLE_GAP_MS) {
       console.log(
         `[sync] last cycle started ${Math.round(since / 60_000)}m ago; ` +
