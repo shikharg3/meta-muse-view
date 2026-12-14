@@ -1,5 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { runCycle, runBackfillCycle } from "./cycle";
+import { purgeExcluded } from "./exclusions";
+import { convertLegacyFx } from "./fx-legacy";
 import {
   runDailyCheckin,
   remindUnanswered,
@@ -11,6 +13,7 @@ import {
 } from "./jobs/checkin";
 import { sendDailyPerformanceReport } from "./jobs/daily-report";
 import { runDueSchedules } from "./jobs/ask-schedules";
+import { runDueReports } from "./jobs/telegram-reports";
 import { pruneReportDrafts } from "@/server/fns/reports";
 import { atOrAfter, berlinNow } from "@/lib/berlin-time";
 import { FIRST_PROMPT_AT, REMINDER_AT, FINAL_NOTICE_AT } from "@/lib/checkin";
@@ -144,6 +147,16 @@ async function notificationsLoop(): Promise<void> {
         );
       }
 
+      // Scheduled report CSVs (/scheduled-reports). Each schedule claims its send date before
+      // running, so this is a no-op on every tick after a schedule's send.
+      for (const run of await runDueReports(now)) {
+        console.log(
+          run.result.ok
+            ? `[telegram-report] sent "${run.name}": ${run.result.rows} row(s)`
+            : `[telegram-report] FAILED "${run.name}": ${run.result.error}`,
+        );
+      }
+
       // Flush BEFORE polling, not after. `flushPendingComments` is bounded by a LIMIT, so even a
       // large backlog cannot starve the poll — it drains one batch per iteration and returns.
       // Polling first would instead park every answer behind a full 30s long-poll before its
@@ -172,7 +185,31 @@ async function notificationsLoop(): Promise<void> {
   }
 }
 
-if (process.argv.includes("--once")) {
+if (process.argv.includes("--purge-exclusions")) {
+  // The scrub, on demand: the same sweep the hourly cycle runs, for the first pass over data that
+  // landed before the ingest filters existed. Idempotent — a second run reports zeroes.
+  purgeExcluded()
+    .then((r) => {
+      console.log("[purge]", JSON.stringify(r));
+      process.exit(0);
+    })
+    .catch((e) => {
+      console.error("[purge] failed:", e);
+      process.exit(1);
+    });
+} else if (process.argv.includes("--convert-fx")) {
+  // The cycle's legacy USD conversion on demand, e.g. to watch it finish before restarting the
+  // service. Stop `meta-sync` first (single-instance — see above). Idempotent.
+  convertLegacyFx()
+    .then((r) => {
+      console.log("[fx]", JSON.stringify(r));
+      process.exit(0);
+    })
+    .catch((e) => {
+      console.error("[fx] failed:", e);
+      process.exit(1);
+    });
+} else if (process.argv.includes("--once")) {
   // Manual one-shot: a full (all-metrics) refresh. Forced past the restart cooldown — someone ran
   // this on purpose.
   runCycle({ full: true, force: true })

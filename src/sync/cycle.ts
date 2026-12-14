@@ -1,7 +1,7 @@
 import { MetaClient, MetaAuthError, MetaCircuitOpenError } from "@/meta/client";
 import type { InsightsClient } from "@/meta/types";
 import { db, schema } from "@/db/client";
-import { eq } from "drizzle-orm";
+import { and, eq, notInArray } from "drizzle-orm";
 import { Limiter } from "@/meta/limiter";
 import { pacingFor, normalizeTier } from "@/meta/rate-limit";
 import {
@@ -19,6 +19,8 @@ import { addDays } from "@/lib/range";
 import { syncClients } from "./jobs/clients";
 import { syncNotionDailyBudgets } from "./jobs/notion-budget";
 import { syncEdges, syncActivities, syncLeadForms } from "./jobs/objects";
+import { purgeExcluded } from "./exclusions";
+import { convertLegacyFx } from "./fx-legacy";
 import {
   markSync,
   recordTokenHealth,
@@ -36,6 +38,8 @@ import {
 } from "./state";
 import { runOnce, type Jobs } from "./run";
 import { syncCreativeImages, syncCreativeSpecs } from "./jobs/creative-specs";
+import { triggerCreativeMirror } from "./jobs/creative-mirror";
+import { env } from "@/lib/env";
 import {
   detectSpendDropAlerts,
   detectAccountAlerts,
@@ -171,10 +175,21 @@ async function openConnection(
       `[sync] ${conn.label}: account enumeration failed; using its known accounts:`,
       e instanceof Error ? e.message : e,
     );
+    // Never a CSV-imported account (one with an upload in import_batches): no token CAN read it,
+    // and calling Meta for it returns #100/33, whose field bisection would poison the shared
+    // meta_field_blocklist for every account.
     seen = await db
       .select({ id: schema.accounts.id, businessId: schema.accounts.businessId })
       .from(schema.accounts)
-      .where(eq(schema.accounts.connectionId, conn.id));
+      .where(
+        and(
+          eq(schema.accounts.connectionId, conn.id),
+          notInArray(
+            schema.accounts.id,
+            db.select({ id: schema.importBatches.accountId }).from(schema.importBatches),
+          ),
+        ),
+      );
   }
   if (conn.accountIds.length) seen = seen.filter((a) => conn.accountIds.includes(a.id));
   return { conn, client, seen };
@@ -398,6 +413,17 @@ export async function runCycle(opts: { full?: boolean; force?: boolean } = {}): 
     // completions — a 4h full pass must not license a second sweep the moment it ends.
     await recordServiceHealth(CYCLE_START_SERVICE, true, opts.full ? "full" : "core");
     await recordServiceHealth(CYCLE_SERVICE, true, opts.full ? "full: running" : "core: running");
+    // Before any sync write: rows stored in a billing currency are converted to USD first, or this
+    // pass would merge USD fields into them (`convertLegacyFx`). A no-op once nothing is left. A
+    // failure (rate source down) is logged and retried next cycle; a row the hourly pass converts
+    // meanwhile is whole again after the next daily full pass, which replaces every field.
+    try {
+      const fx = await convertLegacyFx();
+      if (fx.accounts || fx.unpriced)
+        console.log("[sync] legacy USD conversion:", JSON.stringify(fx));
+    } catch (e) {
+      console.error("[sync] legacy USD conversion failed:", e);
+    }
     // Notion client board first: independent of Meta credentials and non-fatal.
     try {
       const n = await syncClients();
@@ -537,6 +563,22 @@ export async function runCycle(opts: { full?: boolean; force?: boolean } = {}): 
     const stale = [...owner]
       .filter(([, connectionId]) => connectionId === null || !completedIds.has(connectionId))
       .map(([id]) => id);
+
+    // Remove whatever the ingest filters could not see BEFORE anything reads these tables: an
+    // excluded campaign must not reach alert detection, the Notion push, or a dashboard mid-cycle.
+    // A quiet sweep is all zeroes and logs nothing — see `src/sync/exclusions.ts`.
+    try {
+      const purged = await purgeExcluded();
+      const rows = purged.insightRows + purged.breakdownRows + purged.activities + purged.overrides;
+      if (purged.campaigns || purged.adSets || purged.ads || rows)
+        console.log(
+          `[sync] exclusions: purged ${purged.campaigns} campaign(s), ${purged.adSets} ad set(s), ` +
+            `${purged.ads} ad(s), ${purged.adCreatives} creative(s), ${purged.insightRows} insight row(s), ` +
+            `${purged.breakdownRows} breakdown row(s), ${purged.activities} activity row(s)`,
+        );
+    } catch (e) {
+      console.error("[sync] exclusion purge failed:", e);
+    }
     try {
       const n = await detectSpendDropAlerts({ skip: stale });
       if (n > 0) console.log(`[sync] alerts: ${n} new spend-drop alert(s)`);
@@ -563,16 +605,18 @@ export async function runCycle(opts: { full?: boolean; force?: boolean } = {}): 
     } catch (e) {
       console.error("[sync] unassigned spend alert detection failed:", e);
     }
-    // Feeds the board's Destination URL column. Creatives are immutable, so this only ever fetches
-    // ids it has never seen — two fields, by id, for creatives behind ACTIVE ads. Each connection
-    // fetches its own accounts' creatives: no other BM's token can read them.
+    // Feeds the board's Destination URL column and every ad's image. Creatives are immutable, so
+    // this only ever fetches ids it has never seen — three fields, by id, for any stored ad's
+    // creative. Each connection fetches its own accounts' creatives: no other BM's token can read
+    // them.
     for (const l of completed) {
       const accountIds = readable.get(l.conn.id) ?? [];
       try {
         const cs = await syncCreativeSpecs(l.client, accountIds);
-        if (cs.fetched || cs.failed)
+        if (cs.fetched || cs.unavailable || cs.failed)
           console.log(
-            `[sync] ${l.conn.label}: creative specs: ${cs.fetched} fetched, ${cs.failed} unavailable (of ${cs.missing} missing)`,
+            `[sync] ${l.conn.label}: creative specs: ${cs.fetched} fetched, ${cs.unavailable} unavailable, ` +
+              `${cs.failed} failed (of ${cs.missing} missing)`,
           );
       } catch (e) {
         console.error(`[sync] ${l.conn.label}: creative spec sync failed:`, e);
@@ -581,14 +625,31 @@ export async function runCycle(opts: { full?: boolean; force?: boolean } = {}): 
       // an image ad has no thumbnail. The same shape — a catch-up once, then only creatives never seen.
       try {
         const ci = await syncCreativeImages(l.client, accountIds);
-        if (ci.resolved || ci.unknown || ci.failed)
+        if (ci.resolved || ci.unknown || ci.refused || ci.failed)
           console.log(
             `[sync] ${l.conn.label}: creative images: ${ci.resolved} resolved, ${ci.unknown} unknown to Meta, ` +
-              `${ci.failed} failed, ${ci.imageless} with no image (of ${ci.missing} missing)`,
+              `${ci.refused} refused, ${ci.failed} failed, ${ci.imageless} with no image ` +
+              `(of ${ci.missing} missing)`,
           );
       } catch (e) {
         console.error(`[sync] ${l.conn.label}: creative image sync failed:`, e);
       }
+    }
+    // After the images, because it copies them: a creative only has something to mirror once the
+    // step above has given it a URL. The mirror holds its own daily cap, so this can run every cycle.
+    try {
+      const m = await triggerCreativeMirror({
+        url: env().CREATIVE_MIRROR_URL,
+        key: env().CREATIVE_MIRROR_KEY,
+      });
+      if (m && (m.uploaded || m.reused || m.unreachable || m.failed || m.capReached))
+        console.log(
+          `[sync] creative mirror: ${m.uploaded} uploaded, ${m.reused} reused, ` +
+            `${m.unreachable} unreachable, ${m.failed} failed — ${m.uploadsToday}/${m.cap} uploads today` +
+            `${m.capReached ? " (cap reached)" : ""}`,
+        );
+    } catch (e) {
+      console.error("[sync] creative mirror failed:", e);
     }
     // Daily only: push the deliverable daily budget and trailing spend back onto the Notion board.
     // Runs after the refresh above so the campaign/ad-set/account rows it reads are current.
@@ -647,13 +708,21 @@ export async function runBackfillCycle(deadlineMs?: number): Promise<void> {
     (c) => c.isValid !== false,
   );
   if (!connections.length) return;
+  // Never a CSV-imported account: no token can read it (see the enumeration fallback in
+  // `openConnection`), and backfilling it would only advance empty checkpoints.
   const rows = await db
     .select({
       id: schema.accounts.id,
       status: schema.accounts.status,
       connectionId: schema.accounts.connectionId,
     })
-    .from(schema.accounts);
+    .from(schema.accounts)
+    .where(
+      notInArray(
+        schema.accounts.id,
+        db.select({ id: schema.importBatches.accountId }).from(schema.importBatches),
+      ),
+    );
   const structured = await getStructuredAccountIds();
   const disabled = new Set(
     rows.filter((a) => accountStatus(a.status) === "DISABLED").map((a) => a.id),

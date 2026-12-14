@@ -29,7 +29,6 @@ export const MAX_ATTEMPTS = 5;
 /** An ad account as the roll-up needs it. `disableReason` is already humanised. */
 export interface ReportAccount {
   id: string;
-  currency: string;
   status: AccountStatus;
   /**
    * `canDeliver()`: status ACTIVE *and* prepaid headroom left.
@@ -40,6 +39,11 @@ export interface ReportAccount {
    */
   deliverable: boolean;
   disableReason: string | null;
+  /**
+   * CSV-imported, not synced from Meta. Its spend is real, but it carries no account status or cap,
+   * so `status`/`deliverable` are meaningless for it and it is left out of delivery health.
+   */
+  imported: boolean;
 }
 
 /** One campaign, already attributed to its owning Notion row (null = nobody owns it). */
@@ -48,7 +52,7 @@ export interface ReportCampaign {
   accountId: string;
   clientId: string | null;
   clientName: string | null;
-  /** Spend over the reported day, major units, in the ACCOUNT's currency. */
+  /** Spend over the reported day, USD major units (ingestion converts every account to USD). */
   spend: number;
   /** Objective-aware result count over the reported day. */
   results: number;
@@ -56,12 +60,6 @@ export interface ReportCampaign {
   resultLabel: string;
   /** `effective_status === "ACTIVE"` right now. */
   active: boolean;
-}
-
-/** Spend in one currency. Kept separate because this codebase has no FX conversion. */
-export interface CurrencySpend {
-  currency: string;
-  amount: number;
 }
 
 /** A result count under one label. Several entries means the engagement mixes objectives. */
@@ -88,13 +86,8 @@ export interface AccountHealth {
 export interface EngagementRow {
   clientId: string;
   name: string;
-  /** Per currency, descending by amount. One entry in the normal single-currency case. */
-  spend: CurrencySpend[];
-  /**
-   * Sum of every currency's amount. ORDERING ONLY — it adds unlike units, so it must never be
-   * rendered. Mixed-currency engagements are rare and this keeps the sort total.
-   */
-  sortSpend: number;
+  /** Yesterday's spend in USD, rounded to cents. */
+  spend: number;
   /** Descending by count; a single entry when every campaign shares an objective. */
   results: ResultTally[];
   health: AccountHealth;
@@ -202,6 +195,10 @@ const SEVERITY: Record<AccountStatus, number> = { DISABLED: 3, PENDING: 2, PAUSE
  *
  * An account id with no row (never enumerated) counts as PENDING, never as deliverable — a missing
  * account is an unknown, and letting an unknown mark an engagement live would hide a real gap.
+ *
+ * An IMPORTED account is skipped entirely: its status is not known at all (a CSV has none), and under
+ * any-active-wins letting it read as deliverable would hide a real DISABLED sibling. An engagement
+ * whose only accounts are imported therefore falls through to the no-accounts case below.
  */
 export function engagementDelivery(
   accountIds: Iterable<string>,
@@ -213,6 +210,7 @@ export function engagementDelivery(
   let seen = false;
   for (const id of accountIds) {
     const a = accounts.get(id);
+    if (a?.imported) continue;
     if (a?.deliverable) return { status: "ACTIVE", reason: null };
     seen = true;
     const status = a?.status ?? "PENDING";
@@ -223,8 +221,8 @@ export function engagementDelivery(
       reason = a?.disableReason ?? null;
     } else if (status === worst && reason === null) reason = a?.disableReason ?? null;
   }
-  // No accounts at all behind the engagement's campaigns. Nothing is known to be broken, and
-  // inventing a fault would be worse than saying nothing.
+  // No Meta-synced accounts behind the engagement's campaigns (none at all, or only imported ones).
+  // Nothing is known to be broken, and inventing a fault would be worse than saying nothing.
   if (!seen) return { status: "ACTIVE", reason: null };
   if (worst === "ACTIVE") return { status: outOfBudget ? "OUT_OF_BUDGET" : "ACTIVE", reason: null };
   return { status: worst, reason };
@@ -266,23 +264,18 @@ export function aggregateEngagements(
   }
   const rows: EngagementRow[] = [];
   for (const [clientId, g] of groups) {
-    const byCurrency = new Map<string, number>();
+    let total = 0;
     const accountIds = new Set<string>();
     for (const c of g.campaigns) {
       accountIds.add(c.accountId);
-      const currency = accounts.get(c.accountId)?.currency ?? "USD";
-      byCurrency.set(currency, (byCurrency.get(currency) ?? 0) + c.spend);
+      total += c.spend;
     }
-    const spend = [...byCurrency]
-      // Rounded per currency, not on the sum: cents-level float drift otherwise shows up as a
-      // trailing 0.01 that will not reconcile against Meta's own per-day figure.
-      .map(([currency, amount]) => ({ currency, amount: Math.round(amount * 100) / 100 }))
-      .sort((a, b) => b.amount - a.amount || a.currency.localeCompare(b.currency, "en"));
     rows.push({
       clientId,
       name: g.name,
-      spend,
-      sortSpend: spend.reduce((n, s) => n + s.amount, 0),
+      // Rounded: cents-level float drift otherwise shows up as a trailing 0.01 that will not
+      // reconcile against Meta's own per-day figure.
+      spend: Math.round(total * 100) / 100,
       results: collapseResults(g.campaigns),
       health: engagementDelivery(accountIds, accounts),
       campaignCount: g.campaigns.length,
@@ -294,5 +287,5 @@ export function aggregateEngagements(
   // rather than one that follows Map insertion (i.e. whatever order Postgres returned).
   return rows
     .filter(isReportable)
-    .sort((a, b) => b.sortSpend - a.sortSpend || a.name.localeCompare(b.name, "en"));
+    .sort((a, b) => b.spend - a.spend || a.name.localeCompare(b.name, "en"));
 }

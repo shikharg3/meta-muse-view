@@ -43,6 +43,25 @@ const schema = z.object({
   // client's own grants. Compromising that app therefore exposes one client's marked-up figures,
   // never the agency's. Unset disables the portal audience; the internal API is unaffected.
   PORTAL_API_TOKEN: z.string().min(32, "PORTAL_API_TOKEN must be at least 32 chars").optional(),
+  // Hosts (no port) that may serve the IP-only pages — the CSV import and the scheduled reports —
+  // e.g. the droplet's bare IP. Unset = both are unreachable everywhere. See src/lib/import-host.ts.
+  IMPORT_HOSTS: z
+    .string()
+    .default("")
+    .transform((s) =>
+      s
+        .split(",")
+        .map((x) => x.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  // The Base44 creative mirror, asked after each sync to copy newly visible creatives into Base44's
+  // own storage (`src/sync/jobs/creative-mirror.ts`). Both or neither: unset skips the step. The key
+  // is shared with the `creatives` function's CREATIVE_MIRROR_KEY secret and gates only that call.
+  CREATIVE_MIRROR_URL: z.string().url().optional(),
+  CREATIVE_MIRROR_KEY: z
+    .string()
+    .min(32, "CREATIVE_MIRROR_KEY must be at least 32 chars")
+    .optional(),
 });
 
 export type Env = z.infer<typeof schema>;

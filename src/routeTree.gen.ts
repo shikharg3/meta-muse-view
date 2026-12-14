@@ -13,10 +13,12 @@ import { Route as UsersRouteImport } from './routes/users'
 import { Route as SyncRouteImport } from './routes/sync'
 import { Route as SignupRouteImport } from './routes/signup'
 import { Route as SettingsRouteImport } from './routes/settings'
+import { Route as ScheduledReportsRouteImport } from './routes/scheduled-reports'
 import { Route as ReportsRouteImport } from './routes/reports'
 import { Route as PortalRouteImport } from './routes/portal'
 import { Route as OverviewRouteImport } from './routes/overview'
 import { Route as LoginRouteImport } from './routes/login'
+import { Route as ImportRouteImport } from './routes/import'
 import { Route as FinanceRouteImport } from './routes/finance'
 import { Route as CreativesRouteImport } from './routes/creatives'
 import { Route as ChatHistoryRouteImport } from './routes/chat-history'
@@ -66,6 +68,11 @@ const SettingsRoute = SettingsRouteImport.update({
   path: '/settings',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ScheduledReportsRoute = ScheduledReportsRouteImport.update({
+  id: '/scheduled-reports',
+  path: '/scheduled-reports',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ReportsRoute = ReportsRouteImport.update({
   id: '/reports',
   path: '/reports',
@@ -84,6 +91,11 @@ const OverviewRoute = OverviewRouteImport.update({
 const LoginRoute = LoginRouteImport.update({
   id: '/login',
   path: '/login',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ImportRoute = ImportRouteImport.update({
+  id: '/import',
+  path: '/import',
   getParentRoute: () => rootRouteImport,
 } as any)
 const FinanceRoute = FinanceRouteImport.update({
@@ -239,10 +251,12 @@ export interface FileRoutesByFullPath {
   '/chat-history': typeof ChatHistoryRoute
   '/creatives': typeof CreativesRoute
   '/finance': typeof FinanceRoute
+  '/import': typeof ImportRoute
   '/login': typeof LoginRoute
   '/overview': typeof OverviewRoute
   '/portal': typeof PortalRouteWithChildren
   '/reports': typeof ReportsRouteWithChildren
+  '/scheduled-reports': typeof ScheduledReportsRoute
   '/settings': typeof SettingsRoute
   '/signup': typeof SignupRoute
   '/sync': typeof SyncRoute
@@ -277,8 +291,10 @@ export interface FileRoutesByTo {
   '/chat-history': typeof ChatHistoryRoute
   '/creatives': typeof CreativesRoute
   '/finance': typeof FinanceRoute
+  '/import': typeof ImportRoute
   '/login': typeof LoginRoute
   '/overview': typeof OverviewRoute
+  '/scheduled-reports': typeof ScheduledReportsRoute
   '/settings': typeof SettingsRoute
   '/signup': typeof SignupRoute
   '/sync': typeof SyncRoute
@@ -314,10 +330,12 @@ export interface FileRoutesById {
   '/chat-history': typeof ChatHistoryRoute
   '/creatives': typeof CreativesRoute
   '/finance': typeof FinanceRoute
+  '/import': typeof ImportRoute
   '/login': typeof LoginRoute
   '/overview': typeof OverviewRoute
   '/portal': typeof PortalRouteWithChildren
   '/reports': typeof ReportsRouteWithChildren
+  '/scheduled-reports': typeof ScheduledReportsRoute
   '/settings': typeof SettingsRoute
   '/signup': typeof SignupRoute
   '/sync': typeof SyncRoute
@@ -354,10 +372,12 @@ export interface FileRouteTypes {
     | '/chat-history'
     | '/creatives'
     | '/finance'
+    | '/import'
     | '/login'
     | '/overview'
     | '/portal'
     | '/reports'
+    | '/scheduled-reports'
     | '/settings'
     | '/signup'
     | '/sync'
@@ -392,8 +412,10 @@ export interface FileRouteTypes {
     | '/chat-history'
     | '/creatives'
     | '/finance'
+    | '/import'
     | '/login'
     | '/overview'
+    | '/scheduled-reports'
     | '/settings'
     | '/signup'
     | '/sync'
@@ -428,10 +450,12 @@ export interface FileRouteTypes {
     | '/chat-history'
     | '/creatives'
     | '/finance'
+    | '/import'
     | '/login'
     | '/overview'
     | '/portal'
     | '/reports'
+    | '/scheduled-reports'
     | '/settings'
     | '/signup'
     | '/sync'
@@ -467,10 +491,12 @@ export interface RootRouteChildren {
   ChatHistoryRoute: typeof ChatHistoryRoute
   CreativesRoute: typeof CreativesRoute
   FinanceRoute: typeof FinanceRoute
+  ImportRoute: typeof ImportRoute
   LoginRoute: typeof LoginRoute
   OverviewRoute: typeof OverviewRoute
   PortalRoute: typeof PortalRouteWithChildren
   ReportsRoute: typeof ReportsRouteWithChildren
+  ScheduledReportsRoute: typeof ScheduledReportsRoute
   SettingsRoute: typeof SettingsRoute
   SignupRoute: typeof SignupRoute
   SyncRoute: typeof SyncRoute
@@ -519,6 +545,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/scheduled-reports': {
+      id: '/scheduled-reports'
+      path: '/scheduled-reports'
+      fullPath: '/scheduled-reports'
+      preLoaderRoute: typeof ScheduledReportsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/reports': {
       id: '/reports'
       path: '/reports'
@@ -545,6 +578,13 @@ declare module '@tanstack/react-router' {
       path: '/login'
       fullPath: '/login'
       preLoaderRoute: typeof LoginRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/import': {
+      id: '/import'
+      path: '/import'
+      fullPath: '/import'
+      preLoaderRoute: typeof ImportRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/finance': {
@@ -789,10 +829,12 @@ const rootRouteChildren: RootRouteChildren = {
   ChatHistoryRoute: ChatHistoryRoute,
   CreativesRoute: CreativesRoute,
   FinanceRoute: FinanceRoute,
+  ImportRoute: ImportRoute,
   LoginRoute: LoginRoute,
   OverviewRoute: OverviewRoute,
   PortalRoute: PortalRouteWithChildren,
   ReportsRoute: ReportsRouteWithChildren,
+  ScheduledReportsRoute: ScheduledReportsRoute,
   SettingsRoute: SettingsRoute,
   SignupRoute: SignupRoute,
   SyncRoute: SyncRoute,

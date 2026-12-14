@@ -20,7 +20,7 @@ import {
 } from "@/server/fns/dashboard";
 import { kpiSparks } from "@/lib/sparks";
 import { addDays } from "@/lib/range";
-import type { BreakdownRow, TrendPoint } from "@/lib/types";
+import type { AdAccount, BreakdownRow, TrendPoint } from "@/lib/types";
 import {
   WINDOW_PROPS,
   isResolveError,
@@ -40,7 +40,7 @@ const round = (n: number, decimals: number): number => {
   return Math.round(n * f) / f;
 };
 const r2 = (n: number): number => round(n, 2);
-/** Meta stores money in MINOR units (cents). Every figure leaving this module is major units. */
+/** Account-level money (balance, caps, budgets) is stored in USD MINOR units (cents). Every figure leaving this module is major units. */
 const money = (minor: number | null | undefined): number | null =>
   minor == null ? null : round(minor / 100, 2);
 
@@ -516,7 +516,7 @@ export const getBreakdown: AgentTool = {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Funding block for one account, in major units.
+ * Funding block for one account, in USD major units (`billingCurrency` is what Meta bills in).
  *
  * `amountSpent` on `AccountMeta` is our RECORDED LIFETIME spend, not Meta's `amount_spent` (that
  * column is scoped to the current spend-cap cycle and resets on top-up). It therefore must not be
@@ -524,14 +524,15 @@ export const getBreakdown: AgentTool = {
  * publishes the two separately, names the lifetime figure for what it is, and never computes
  * headroom.
  */
-function funding(meta: AccountMeta, currency: string) {
+function funding(meta: AccountMeta, account: Pick<AdAccount, "currency" | "billingCurrency">) {
   const cap = money(meta.spendCap);
   // Meta reports a 1-cent spend cap on accounts it has blocked (the case `canDeliver` in
   // sync/jobs/notion-budget.ts guards against with a `> 0` test that would otherwise pass). Left
   // unlabelled it reads as "capped at $0.01", which no one would recognise as a block.
   const blocked = meta.spendCap === 1;
   return {
-    currency,
+    currency: account.currency,
+    billingCurrency: account.billingCurrency,
     balance: money(meta.balance),
     spendCap: cap,
     uncapped: !cap,
@@ -552,7 +553,7 @@ export const getAccountDetail: AgentTool = {
   definition: {
     name: "get_account_detail",
     description:
-      "Everything we hold about ONE ad account: `funding` (balance, spendCap, whether it is uncapped, and lifetimeSpend — all in the account's currency, converted from Meta's cents), `meta` (timezoneName, businessName/Business Manager, createdTime), Meta `status` with disableReason/disabledSince, `lastChecked` (last sync), current-window `kpis` (spend, impressions, clicks, ctr, cpc, cpm, conversions, revenue, roas, reach, objective results) with `deltasPct` (percent change vs the preceding equal-length window), and the account's top campaigns by spend. THIS is the tool for 'how much balance/budget is left on this account', 'what timezone is it in', 'which Business Manager owns it', 'when was it created', 'why is it disabled', 'why isn't it spending'. Read `funding.spendCapNote` before doing any arithmetic on the funding numbers: spendCap is a CURRENT-CYCLE ceiling and lifetimeSpend is a lifetime total, so subtracting one from the other is wrong — `balance` is the figure to quote for money on the account. When `funding.cannotDeliver` is present, Meta has BLOCKED the account (it marks that with a 1-cent cap) and nothing can spend from it — lead with that. Takes ONE account: pass an act_ id or an account name. A client name that maps to several accounts comes back as an error listing them, so ask the user which one (or use get_client_stats for the client-wide per-account rollup).",
+      "Everything we hold about ONE ad account: `funding` (balance, spendCap, whether it is uncapped, and lifetimeSpend — all in USD (`currency` is always USD; `billingCurrency` is the currency Meta bills the account in, a fact rather than the unit of any figure)), `meta` (timezoneName, businessName/Business Manager, createdTime), Meta `status` with disableReason/disabledSince, `lastChecked` (last sync), current-window `kpis` (spend, impressions, clicks, ctr, cpc, cpm, conversions, revenue, roas, reach, objective results) with `deltasPct` (percent change vs the preceding equal-length window), and the account's top campaigns by spend. THIS is the tool for 'how much balance/budget is left on this account', 'what timezone is it in', 'which Business Manager owns it', 'when was it created', 'why is it disabled', 'why isn't it spending'. Read `funding.spendCapNote` before doing any arithmetic on the funding numbers: spendCap is a CURRENT-CYCLE ceiling and lifetimeSpend is a lifetime total, so subtracting one from the other is wrong — `balance` is the figure to quote for money on the account. When `funding.cannotDeliver` is present, Meta has BLOCKED the account (it marks that with a 1-cent cap) and nothing can spend from it — lead with that. Takes ONE account: pass an act_ id or an account name. A client name that maps to several accounts comes back as an error listing them, so ask the user which one (or use get_client_stats for the client-wide per-account rollup).",
     input_schema: {
       type: "object",
       properties: {
@@ -599,6 +600,7 @@ export const getAccountDetail: AgentTool = {
         id: account.id,
         name: account.name,
         currency: account.currency,
+        billingCurrency: account.billingCurrency,
         status: account.status,
         disableReason: account.disableReason,
         disabledSince: account.disabledSince,
@@ -606,7 +608,7 @@ export const getAccountDetail: AgentTool = {
       },
       window: { since: w.since, until: w.until, days: w.days },
       funding: meta
-        ? funding(meta, account.currency)
+        ? funding(meta, account)
         : { note: "No synced account row, so balance and spend cap are unknown." },
       meta: meta
         ? {

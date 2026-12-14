@@ -1,5 +1,6 @@
 import { and, eq, gte, inArray, lte, notInArray, sql } from "drizzle-orm";
 import { db, schema } from "@/db/client";
+import { getImportedAccountIds } from "@/sync/state";
 import {
   deriveKpis,
   windowStart,
@@ -52,7 +53,7 @@ export interface ClientAccountRow {
   hasData: boolean;
   status: AccountStatus | null; // Meta account_status; null = account not in the current BM sync
   disableReason: string | null; // human-readable Meta disable_reason; null when active/unknown
-  amountSpent: number | null; // lifetime spend (account currency, minor units)
+  amountSpent: number | null; // lifetime spend (USD cents)
 }
 
 /**
@@ -715,8 +716,9 @@ export async function fetchClientCampaigns(
 export interface ActiveCampaign {
   name: string;
   account: string;
-  /** Meta account status — DISABLED = suspended/disabled by Meta (with reason). */
-  accountStatus: AccountStatus;
+  /** Meta account status — DISABLED = suspended/disabled by Meta (with reason). null = unknown: the
+   *  account is CSV-imported, which carries no status, so ACTIVE would be invented. */
+  accountStatus: AccountStatus | null;
   accountDisableReason: string | null;
   client: string | null;
   /** Campaign status (ACTIVE / PAUSED / …). */
@@ -750,45 +752,47 @@ export async function fetchActiveCampaigns(w: DateWindow): Promise<ActiveCampaig
   if (active.length === 0) return [];
   const ids = active.map((c) => c.id);
   const acctIds = [...new Set(active.map((c) => c.accountId))];
-  const [clientRows, acctRows, insightRows, campBudgets, adsetBudgets] = await Promise.all([
-    db.select().from(schema.clients),
-    db
-      .select({
-        id: schema.accounts.id,
-        status: schema.accounts.status,
-        disableReason: schema.accounts.disableReason,
-      })
-      .from(schema.accounts)
-      .where(inArray(schema.accounts.id, acctIds)),
-    db
-      .select({
-        entityId: schema.insightsDaily.entityId,
-        clicks: schema.insightsDaily.clicks,
-        actions: schema.insightsDaily.actions,
-        actionValues: schema.insightsDaily.actionValues,
-      })
-      .from(schema.insightsDaily)
-      .where(
-        and(
-          eq(schema.insightsDaily.level, "campaign"),
-          inArray(schema.insightsDaily.entityId, ids),
-          gte(schema.insightsDaily.date, w.since),
-          lte(schema.insightsDaily.date, w.until),
+  const [clientRows, acctRows, insightRows, campBudgets, adsetBudgets, imported] =
+    await Promise.all([
+      db.select().from(schema.clients),
+      db
+        .select({
+          id: schema.accounts.id,
+          status: schema.accounts.status,
+          disableReason: schema.accounts.disableReason,
+        })
+        .from(schema.accounts)
+        .where(inArray(schema.accounts.id, acctIds)),
+      db
+        .select({
+          entityId: schema.insightsDaily.entityId,
+          clicks: schema.insightsDaily.clicks,
+          actions: schema.insightsDaily.actions,
+          actionValues: schema.insightsDaily.actionValues,
+        })
+        .from(schema.insightsDaily)
+        .where(
+          and(
+            eq(schema.insightsDaily.level, "campaign"),
+            inArray(schema.insightsDaily.entityId, ids),
+            gte(schema.insightsDaily.date, w.since),
+            lte(schema.insightsDaily.date, w.until),
+          ),
         ),
-      ),
-    db
-      .select({ id: schema.campaigns.id, dailyBudget: schema.campaigns.dailyBudget })
-      .from(schema.campaigns)
-      .where(inArray(schema.campaigns.id, ids)),
-    db
-      .select({
-        campaignId: schema.adSets.campaignId,
-        dailyBudget: schema.adSets.dailyBudget,
-        effectiveStatus: schema.adSets.effectiveStatus,
-      })
-      .from(schema.adSets)
-      .where(inArray(schema.adSets.campaignId, ids)),
-  ]);
+      db
+        .select({ id: schema.campaigns.id, dailyBudget: schema.campaigns.dailyBudget })
+        .from(schema.campaigns)
+        .where(inArray(schema.campaigns.id, ids)),
+      db
+        .select({
+          campaignId: schema.adSets.campaignId,
+          dailyBudget: schema.adSets.dailyBudget,
+          effectiveStatus: schema.adSets.effectiveStatus,
+        })
+        .from(schema.adSets)
+        .where(inArray(schema.adSets.campaignId, ids)),
+      getImportedAccountIds(),
+    ]);
   // An account reused across clients over time is claimed by several current clients, so a campaign
   // must be attributed by NAME there — "first claimant wins" would credit it to the wrong client.
   // The one shared ownership ladder (override -> name -> sole ACTIVE claimant -> nobody). This used
@@ -819,7 +823,7 @@ export async function fetchActiveCampaigns(w: DateWindow): Promise<ActiveCampaig
   const round2 = (n: number) => Math.round(n * 100) / 100;
   return active.map((c) => {
     const acct = acctById.get(c.accountId);
-    const status = accountStatus(acct?.status);
+    const status = imported.has(c.accountId) ? null : accountStatus(acct?.status);
     const cents =
       campBudgetById.get(c.id) ?? (adsetSumById.has(c.id) ? adsetSumById.get(c.id) : null);
     return {
@@ -847,7 +851,11 @@ export async function fetchActiveCampaigns(w: DateWindow): Promise<ActiveCampaig
 export interface AccountDirectoryRow {
   id: string;
   name: string | null;
-  status: AccountStatus; // ACTIVE | PAUSED | DISABLED | PENDING (DISABLED = suspended by Meta)
+  // ACTIVE | PAUSED | DISABLED | PENDING (DISABLED = suspended by Meta). null = unknown: a
+  // CSV-imported account has no Meta status, and defaulting it to ACTIVE would be invented.
+  status: AccountStatus | null;
+  // "meta" = synced from Meta; "import" = loaded from a CSV export the token cannot read live.
+  source: "meta" | "import";
   disableReason: string | null;
   disabledSince: string | null; // date it flipped to DISABLED (YYYY-MM-DD), or null if not synced
   client: string | null; // client that owns this account, if mapped
@@ -874,7 +882,7 @@ export interface AccountDirectory {
  * `mappingSyncedAt` exposes how fresh the Notion mapping is so a just-made board edit can be flagged.
  */
 export async function fetchAccountDirectory(): Promise<AccountDirectory> {
-  const [accts, clients] = await Promise.all([
+  const [accts, clients, importedIds] = await Promise.all([
     db
       .select({
         id: schema.accounts.id,
@@ -884,6 +892,7 @@ export async function fetchAccountDirectory(): Promise<AccountDirectory> {
       })
       .from(schema.accounts),
     db.select().from(schema.clients),
+    getImportedAccountIds(),
   ]);
   // Only CURRENT clients own accounts; a removed ghost row must not mask the live owner's status.
   const live = clients.filter((c) => c.removedAt == null);
@@ -921,13 +930,15 @@ export async function fetchAccountDirectory(): Promise<AccountDirectory> {
   return {
     mappingSyncedAt: mappingSyncedAt?.toISOString() ?? null,
     unsyncedActiveAccounts,
-    accounts: accts.map((a) => {
-      const status = accountStatus(a.status);
+    accounts: accts.map((a): AccountDirectoryRow => {
+      const imported = importedIds.has(a.id);
+      const status = imported ? null : accountStatus(a.status);
       const o = owner.get(a.id);
       return {
         id: a.id,
         name: a.name,
         status,
+        source: imported ? "import" : "meta",
         disableReason: status === "DISABLED" ? disableReasonLabel(a.disableReason) : null,
         disabledSince: status === "DISABLED" ? (disabledSince.get(a.id) ?? null) : null,
         client: o?.name ?? null,

@@ -17,6 +17,12 @@ import {
 import { sql } from "drizzle-orm";
 import type { CheckinStatus, PromptState } from "@/lib/checkin";
 
+/**
+ * Every money column in this database is USD — see `src/lib/fx.ts`. `currency` is the account's
+ * Meta BILLING currency (what Meta reports, and what each figure was converted from), not the unit
+ * of any stored amount. `amount_spent`, `balance` and `spend_cap` are USD cents; `raw` keeps Meta's
+ * own figures in the billing currency's minor units.
+ */
 export const accounts = pgTable("accounts", {
   id: text("id").primaryKey(),
   name: text("name").notNull(),
@@ -35,9 +41,14 @@ export const accounts = pgTable("accounts", {
   connectionId: text("connection_id"),
   createdTime: timestamp("created_time", { withTimezone: true }),
   raw: jsonb("raw"),
+  // Who maintains this account's rows. 'meta' for every account, CSV-imported ones included: an
+  // imported account is identified by its uploads in `import_batches`, not by this column.
+  source: text("source").notNull().default("meta"),
   syncedAt: timestamp("synced_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
+// Budget and bid columns here and on `ad_sets` / `ads` are USD cents (`src/lib/fx.ts`); `raw` keeps
+// Meta's figures in the account currency.
 export const campaigns = pgTable("campaigns", {
   id: text("id").primaryKey(),
   accountId: text("account_id").notNull(),
@@ -157,6 +168,12 @@ export const insightsDaily = pgTable(
     inlinePostEngagement: bigint("inline_post_engagement", { mode: "number" }),
     fullViewImpressions: bigint("full_view_impressions", { mode: "number" }),
     fullViewReach: bigint("full_view_reach", { mode: "number" }),
+    // What the money in this row was converted from: the account's billing currency, the USD per
+    // unit applied, and Meta's own spend before conversion. Every other original figure is the
+    // stored one divided by `fx_rate`. Null only on rows written before the conversion existed.
+    sourceCurrency: text("source_currency"),
+    fxRate: doublePrecision("fx_rate"),
+    spendLocal: doublePrecision("spend_local"),
     syncedAt: timestamp("synced_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
@@ -183,6 +200,10 @@ export const insightsBreakdownDaily = pgTable(
     reach: bigint("reach", { mode: "number" }).notNull().default(0),
     dims: jsonb("dims"),
     raw: jsonb("raw"),
+    // As on `insights_daily`.
+    sourceCurrency: text("source_currency"),
+    fxRate: doublePrecision("fx_rate"),
+    spendLocal: doublePrecision("spend_local"),
     syncedAt: timestamp("synced_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
@@ -192,6 +213,52 @@ export const insightsBreakdownDaily = pgTable(
     index("insights_breakdown_daily_date_idx").on(t.date),
     index("insights_breakdown_daily_account_date_idx").on(t.accountId, t.date),
   ],
+);
+
+/**
+ * One accepted CSV upload for an imported account. An account with at least one batch IS an
+ * imported account (`getImportedAccountIds` in src/sync/state.ts): the sync never calls Meta for it,
+ * and alerts and delivery-health checks skip it. The upload is authoritative for its whole date
+ * range: committing it replaces every insight row of that account dated `date_from..date_to`, at
+ * every level. The rows themselves live in the ordinary synced tables.
+ */
+export const importBatches = pgTable(
+  "import_batches",
+  {
+    id: text("id").primaryKey(),
+    accountId: text("account_id").notNull(),
+    fileName: text("file_name"),
+    fileSha256: text("file_sha256").notNull(),
+    dateFrom: date("date_from").notNull(),
+    dateTo: date("date_to").notNull(),
+    // Insight rows written per level, e.g. {"account": 14, "campaign": 28, "adset": 28, "ad": 56}.
+    rowsByLevel: jsonb("rows_by_level").notNull(),
+    spend: doublePrecision("spend").notNull(),
+    // The upload's own currency and spend total in it; `spend` is the USD it was stored as.
+    currency: text("currency"),
+    spendLocal: doublePrecision("spend_local"),
+    uploadedBy: text("uploaded_by").notNull(),
+    uploadedAt: timestamp("uploaded_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("import_batches_account_idx").on(t.accountId, t.uploadedAt)],
+);
+
+/**
+ * USD per one unit of `currency` for each calendar day (`src/lib/fx.ts`). A weekend or holiday
+ * carries the last published rate, named in `rate_date`. Only settled days are stored: a day whose
+ * rate a later publication could still replace is resolved in memory and fetched again.
+ */
+export const fxRates = pgTable(
+  "fx_rates",
+  {
+    currency: text("currency").notNull(),
+    date: date("date").notNull(),
+    usdPerUnit: doublePrecision("usd_per_unit").notNull(),
+    rateDate: date("rate_date").notNull(),
+    source: text("source").notNull(),
+    fetchedAt: timestamp("fetched_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.currency, t.date] })],
 );
 
 export const syncState = pgTable("sync_state", {
@@ -216,6 +283,21 @@ export const syncCheckpoints = pgTable(
   },
   (t) => [primaryKey({ columns: [t.accountId, t.dataset] })],
 );
+
+/**
+ * Meta ids the sync must never store — see `src/sync/exclusions.ts` for the whole mechanism.
+ *
+ * Ids only, never names: the point of an exclusion is that the excluded campaign's name does not
+ * live in this database, so there is nothing here to read it back off. `reason` records how an id
+ * got here ("purge" from the sweep, "name" from an ingest filter) purely so an operator can tell a
+ * deliberate seed from something the pattern caught later.
+ */
+export const syncExclusions = pgTable("sync_exclusions", {
+  id: text("id").primaryKey(),
+  kind: text("kind").notNull(), // "campaign" | "adset" | "ad" | "account"
+  reason: text("reason").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
 
 /**
  * One row per Business Manager the sync reads: that BM's system-user token, minted against that BM's
@@ -259,8 +341,10 @@ export const syncCheckpoints = pgTable(
  *   WHERE c.id = 'singleton' AND c.system_user_token_enc IS NOT NULL
  *     AND c.app_secret_enc IS NOT NULL AND c.business_id <> '' AND c.app_id <> ''
  *   ON CONFLICT DO NOTHING;
+ *   -- CSV-imported accounts (an upload in import_batches) stay unassigned: no token can read them.
  *   UPDATE accounts SET connection_id = 'primary'
- *   WHERE connection_id IS NULL AND EXISTS (SELECT 1 FROM meta_connections WHERE id = 'primary');
+ *   WHERE connection_id IS NULL AND EXISTS (SELECT 1 FROM meta_connections WHERE id = 'primary')
+ *     AND id NOT IN (SELECT account_id FROM import_batches);
  *
  * PHASE 2, only once the code reading `meta_connections` is the code deployed (the old sync reads
  * the columns this drops):
@@ -1533,3 +1617,67 @@ export const appEvents = pgTable(
     index("app_events_session_idx").on(t.sessionId),
   ],
 );
+
+/**
+ * A saved report recipe sent as CSV to one Telegram chat on a cadence, by the worker
+ * (`src/sync/jobs/telegram-reports.ts`). Managed only from the IP-only page `/scheduled-reports`;
+ * see docs/scheduled-reports.md. The recipe columns mirror `ReportRecipe` (`src/lib/scheduled-report.ts`).
+ *
+ * `run_date` is the Berlin date of the last claimed send. The worker claims it with a conditional
+ * update BEFORE building and sending; `sent_at` stays null on failure and `attempts` counts tries, so
+ * the 30s loop retries a transient Telegram failure a bounded number of times — the same trade as
+ * `daily_report_runs`.
+ *
+ * RESTRICT on client_id, like report_runs: clients are soft-deleted via removed_at, never deleted.
+ * DDL: deploy/ddl/2026-10-28-adset-reports.sql, then 2026-10-28-scheduled-reports.sql (by hand).
+ */
+export const telegramReportSchedules = pgTable("telegram_report_schedules", {
+  id: text("id").primaryKey(), // crypto.randomUUID()
+  name: text("name").notNull(),
+  clientId: text("client_id")
+    .notNull()
+    .references(() => clients.id, { onDelete: "restrict" }),
+  brands: jsonb("brands").notNull().default([]), // string[] brand keys; [] = whole client
+  campaignIds: jsonb("campaign_ids").notNull().default([]), // string[]; [] = every campaign in scope
+  columns: jsonb("columns").notNull(), // string[] catalog keys, IN USER ORDER
+  breakdown: text("breakdown").notNull().default("adset"),
+  timeIncrement: text("time_increment").notNull().default("1"), // Meta's time_increment verbatim
+  rangePreset: text("range_preset").notNull().default("yesterday"), // a DATE_PRESETS key
+  markup: doublePrecision("markup"),
+  modeled: boolean("modeled").notNull().default(false), // interrupted days replaced by an estimate
+  // Renames, column headers and the split (`ReportAdjustments`); {} = none.
+  adjustments: jsonb("adjustments").notNull().default({}),
+  // The sent file's name without extension; {since}, {until}, {today} are filled. Null = generated.
+  filename: text("filename"),
+  filenameModeled: boolean("filename_modeled").notNull().default(false), // append "_modeled"
+  chatId: text("chat_id").notNull(), // Telegram ids exceed 32-bit, hence text
+  cadence: text("cadence").notNull().default("daily"), // daily | weekdays | weekly | monthly
+  weekday: integer("weekday"), // 1 = Monday, for weekly
+  monthDay: integer("month_day"), // 1-28, for monthly
+  hour: integer("hour").notNull().default(10), // Berlin wall clock
+  minute: integer("minute").notNull().default(0),
+  active: boolean("active").notNull().default(true),
+  runDate: date("run_date"),
+  sentAt: timestamp("sent_at", { withTimezone: true }),
+  attempts: integer("attempts").notNull().default(0),
+  lastError: text("last_error"),
+  createdBy: text("created_by"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+/**
+ * Saved recipes of the scheduled-reports page, independent of the Report Builder's
+ * `report_templates`: this module's recipes carry brands, identity columns and modeling, which that
+ * table cannot hold, and editing one must never change the other. `recipe` is a `ReportRecipe`,
+ * validated on save (`src/server/fns/scheduled-reports.ts`).
+ * DDL: deploy/ddl/2026-10-28-report-templates.sql.
+ */
+export const telegramReportTemplates = pgTable("telegram_report_templates", {
+  id: text("id").primaryKey(), // crypto.randomUUID()
+  name: text("name").notNull(),
+  recipe: jsonb("recipe").notNull(),
+  createdBy: text("created_by"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});

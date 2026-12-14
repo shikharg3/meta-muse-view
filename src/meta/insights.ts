@@ -1,3 +1,4 @@
+import { convertInsightRow } from "@/lib/fx";
 import type { InsightRow } from "./types";
 
 type ActionArr = { action_type: string; value: string }[] | undefined;
@@ -49,14 +50,26 @@ export interface NormalizedInsight {
   inlinePostEngagement: number | null;
   fullViewImpressions: number | null;
   fullViewReach: number | null;
+  /** The account's billing currency every money field above was converted from. */
+  sourceCurrency: string;
+  /** USD per unit of `sourceCurrency` applied to this row (1 for a USD account). */
+  fxRate: number;
+  /** Meta's own spend, in `sourceCurrency`. */
+  spendLocal: number;
 }
 
+/**
+ * One merged Meta insight row as an `insights_daily` row, every money figure — the promoted columns
+ * and `raw` alike — in USD at `fx.rate` (`src/lib/fx.ts`).
+ */
 export function normalizeInsightRow(
-  row: InsightRow,
+  metaRow: InsightRow,
   level: string,
   entityId: string,
   accountId: string,
+  fx: { currency: string; rate: number },
 ): NormalizedInsight {
+  const row = convertInsightRow(metaRow, fx.rate);
   return {
     level,
     entityId,
@@ -86,7 +99,56 @@ export function normalizeInsightRow(
     inlinePostEngagement: numOrNull(row.inline_post_engagement),
     fullViewImpressions: numOrNull(row.full_view_impressions),
     fullViewReach: numOrNull(row.full_view_reach),
+    sourceCurrency: fx.currency,
+    fxRate: fx.rate,
+    spendLocal: n(metaRow.spend),
   };
+}
+
+/**
+ * The Meta field each promoted metric column is read from. A pass that did not get a field back —
+ * the hourly refresh asks for CORE only, and a group Meta rejects returns nothing — must leave that
+ * column as stored instead of nulling it (`syncInsightsRange`).
+ */
+export const PROMOTED_FIELD = {
+  spend: "spend",
+  spendLocal: "spend",
+  impressions: "impressions",
+  reach: "reach",
+  clicks: "clicks",
+  inlineLinkClicks: "inline_link_clicks",
+  ctr: "ctr",
+  cpc: "cpc",
+  cpm: "cpm",
+  conversions: "actions",
+  conversionValues: "action_values",
+  purchaseRoas: "purchase_roas",
+  actions: "actions",
+  actionValues: "action_values",
+  frequency: "frequency",
+  qualityRanking: "quality_ranking",
+  engagementRateRanking: "engagement_rate_ranking",
+  conversionRateRanking: "conversion_rate_ranking",
+  estimatedAdRecallRate: "estimated_ad_recall_rate",
+  uniqueClicks: "unique_clicks",
+  uniqueCtr: "unique_ctr",
+  inlinePostEngagement: "inline_post_engagement",
+  fullViewImpressions: "full_view_impressions",
+  fullViewReach: "full_view_reach",
+} as const satisfies Partial<Record<keyof NormalizedInsight, string>>;
+
+/**
+ * A row Meta zeroed (`SPEND_CORRUPTING_METRICS`): no spend and no impressions, yet a CPM, CPC or CTR
+ * that can only have been computed from spend, impressions and clicks that were there. A day an ad did
+ * not deliver (a late lead credited to it, say) carries no ratios, and a sub-cent day Meta rounds to
+ * spend "0" still counts its impressions, so neither matches.
+ */
+export function isZeroedInsightRow(row: InsightRow): boolean {
+  return (
+    n(row.spend) === 0 &&
+    n(row.impressions) === 0 &&
+    (n(row.cpm) > 0 || n(row.cpc) > 0 || n(row.ctr) > 0)
+  );
 }
 
 /** Map a Graph object id to its insights level. */

@@ -853,7 +853,7 @@ export interface ReportArgs {
 }
 
 /** Load campaign_id → objective for the given accounts (for objective-aware results). */
-async function objectiveMap(accountIds: string[]): Promise<Record<string, string>> {
+export async function objectiveMap(accountIds: string[]): Promise<Record<string, string>> {
   if (accountIds.length === 0) return {};
   const rows = await db
     .select({ id: schema.campaigns.id, objective: schema.campaigns.objective })
@@ -871,7 +871,7 @@ async function objectiveMap(accountIds: string[]): Promise<Record<string, string
  * and a website registration (reported as `complete_registration`, never as `lead`). Without this the
  * report counts an action type that does not exist for the campaign and shows a confident zero.
  */
-async function customEventMap(accountIds: string[]): Promise<Record<string, string>> {
+export async function customEventMap(accountIds: string[]): Promise<Record<string, string>> {
   if (accountIds.length === 0) return {};
   const rows = await db
     .select({

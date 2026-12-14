@@ -43,6 +43,10 @@ function excluding(column: SQL, ids: string[] = []): SQL {
  * account already flagged in the last 7 days is skipped, so a persistent collapse alerts once, not
  * every day. Returns the count of new alerts.
  *
+ * CSV-imported accounts (those with an upload in import_batches) are excluded throughout, including
+ * from the as-of day: an import lands on its own schedule, so a lagging (or ahead-of-sync) file is
+ * not a ban signal and must not move the reference day the synced accounts are judged on.
+ *
  * `skip` names accounts whose data this cycle did NOT refresh (their connection's token is dead or
  * its pass stopped early). Their latest day is simply missing, which reads exactly like a collapse
  * to zero — so judging them would page "possible ban" for a sync problem.
@@ -50,8 +54,13 @@ function excluding(column: SQL, ids: string[] = []): SQL {
 export async function detectSpendDropAlerts(opts: { skip?: string[] } = {}): Promise<number> {
   const keep = 1 - ALERT_DROP_PCT;
   const result = await db.execute(sql`
-    WITH asof AS (
-      SELECT max(date) AS d FROM insights_daily WHERE level = 'account' AND date < CURRENT_DATE
+    WITH imported AS (
+      SELECT DISTINCT account_id AS id FROM import_batches
+    ),
+    asof AS (
+      SELECT max(date) AS d FROM insights_daily
+      WHERE level = 'account' AND date < CURRENT_DATE
+        AND entity_id NOT IN (SELECT id FROM imported)
     ),
     recent AS (
       SELECT entity_id, sum(spend) AS latest FROM insights_daily, asof
@@ -67,6 +76,7 @@ export async function detectSpendDropAlerts(opts: { skip?: string[] } = {}): Pro
     LEFT JOIN recent r ON r.entity_id = b.entity_id
     LEFT JOIN accounts a ON a.id = b.entity_id
     WHERE b.avg_daily >= ${ALERT_MIN_BASELINE}
+      AND b.entity_id NOT IN (SELECT id FROM imported)
       AND coalesce(r.latest, 0) <= ${keep} * b.avg_daily
       ${excluding(sql`b.entity_id`, opts.skip)}
       AND NOT EXISTS (
@@ -175,8 +185,13 @@ export interface AccountAlertRow {
   client: string;
   /** Meta `account_status`, raw as stored. */
   status: string | null;
-  /** Lifetime prepaid ceiling in MINOR units; null/0 = uncapped. */
+  /** Lifetime prepaid ceiling in USD cents; null/0 = uncapped. */
   spendCap: number | null;
+  /**
+   * Meta's own spend cap as it reported it (billing currency). Keys the low-funds alert: the USD
+   * figure above moves with the exchange rate, which must not read as a top-up.
+   */
+  capKey: string | null;
   amountSpent: number | null;
   spend7d: number;
   spendYesterday: number;
@@ -234,7 +249,7 @@ export function classifyAccount(row: AccountAlertRow, yesterday: string): Accoun
       accountId: row.id,
       accountName: name,
       // Keyed by the cap: a top-up moves the cap, so the next drain alerts again.
-      dedupe: `low_funds:${row.id}:${cap}`,
+      dedupe: `low_funds:${row.id}:${row.capKey ?? cap}`,
       message: `${label} - $${remaining.toFixed(2)} remaining`,
       severity: remaining <= 0 ? "critical" : "warning",
       metric: remaining,
@@ -264,6 +279,7 @@ interface RawAccountAlertRow {
   client: string;
   status: string | null;
   spend_cap: number | null;
+  spend_cap_meta: string | null;
   amount_spent: number | null;
   spend7d: number;
   spend_yesterday: number;
@@ -271,7 +287,10 @@ interface RawAccountAlertRow {
 
 /**
  * Detect disabled accounts, accounts nearly out of prepaid budget, and active accounts that stopped
- * spending. Only accounts mapped to a CURRENT client are considered.
+ * spending. Only accounts mapped to a CURRENT client are considered, and never CSV-imported ones
+ * (an upload in import_batches): an import has no status/cap/amount-spent, which `classifyAccount`
+ * would read as an uncapped ACTIVE account and fire no_spend whenever the import lags. Excluding
+ * them in the query also keeps them out of `recovered`, so they can neither raise nor clear an alert.
  *
  * `silent` records a kind's current state without notifying. Used once on rollout: the book of
  * business already contains 74 disabled and 10 nearly-drained accounts, and delivering that history
@@ -308,12 +327,14 @@ export async function detectAccountAlerts(
       WHERE level = 'account' AND date = ${yesterday}::date GROUP BY entity_id
     )
     SELECT a.id, a.name, o.name AS client, a.status, a.spend_cap, a.amount_spent,
+           a.raw->>'spend_cap' AS spend_cap_meta,
            coalesce(s7.v, 0) AS spend7d, coalesce(sy.v, 0) AS spend_yesterday
     FROM accounts a
     JOIN owner o ON o.acct = a.id
     LEFT JOIN s7 ON s7.entity_id = a.id
     LEFT JOIN sy ON sy.entity_id = a.id
-    WHERE TRUE ${excluding(sql`a.id`, opts.skip)}
+    WHERE a.id NOT IN (SELECT account_id FROM import_batches)
+      ${excluding(sql`a.id`, opts.skip)}
   `);
   const rows = result as unknown as RawAccountAlertRow[];
 
@@ -331,6 +352,7 @@ export async function detectAccountAlerts(
       client: r.client,
       status: r.status,
       spendCap: r.spend_cap == null ? null : Number(r.spend_cap),
+      capKey: r.spend_cap_meta ?? (r.spend_cap == null ? null : String(r.spend_cap)),
       amountSpent: r.amount_spent == null ? null : Number(r.amount_spent),
       spend7d: Number(r.spend7d),
       spendYesterday: Number(r.spend_yesterday),

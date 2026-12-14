@@ -228,7 +228,7 @@ const listSpareAccounts: AgentTool = {
     description:
       'Inventory of the operator-owned ad-account registry by lifecycle state — the answer to "how many spare accounts do we have?" and "what could we move a client onto?". `usage_state` is OUR lifecycle, not a Meta status: `in_use` (running), `spare` (held in reserve), `retired` (finished with). Defaults to `spare`; pass `all` for the whole registry. Always returns `counts` for all three states plus `total`, then `matched` and `accounts` for the requested state. Each account carries `id` (act_… — the join key to every performance tool), `label`, `usageState`, `bms` (the NAMES of the Business Managers that can reach it: an empty list means the account is registered but unreachable, and a single entry is a single point of failure — ' +
       RISK_RULE +
-      " ), `notes`, and `synced`, the live facts joined from the hourly Meta sync: `name`, `status` (ACTIVE/PAUSED/DISABLED), `disableReason` (humanised, present only when disabled), `spendCap` and `balance` in whole currency units, and `currency`. `synced` is ABSENT when the account is not in our synced book — our token cannot see it, which matters before promising it as a usable spare. Capped at " +
+      ' ), `notes`, and `synced`, the live facts joined from the hourly Meta sync: `name`, `status` (ACTIVE/PAUSED/DISABLED), `disableReason` (humanised, present only when disabled), `spendCap` and `balance` in whole USD (`currency` is always "USD"; every figure is converted at ingestion), and `billingCurrency` (the currency Meta bills the account in — a fact about the account, not the unit of these figures). `synced` is ABSENT when the account is not in our synced book — our token cannot see it, which matters before promising it as a usable spare. Capped at ' +
       String(ACCOUNT_CAP) +
       " rows. For per-account redundancy verdicts use get_infra_risk; for spend and delivery use list_accounts or get_overview.",
     input_schema: {
@@ -283,7 +283,7 @@ const listSpareAccounts: AgentTool = {
                 ...(disableReasonLabel(a.synced.disableReason)
                   ? { disableReason: disableReasonLabel(a.synced.disableReason) }
                   : {}),
-                // Meta reports money in minor units; every screen divides by 100 before showing it.
+                // Stored as USD cents; every screen divides by 100 before showing it.
                 ...(a.synced.spendCap == null
                   ? {}
                   : { spendCap: Math.round(a.synced.spendCap) / 100 }),
@@ -291,6 +291,7 @@ const listSpareAccounts: AgentTool = {
                   ? {}
                   : { balance: Math.round(a.synced.balance) / 100 }),
                 currency: a.synced.currency,
+                billingCurrency: a.synced.billingCurrency,
               },
             }
           : {}),

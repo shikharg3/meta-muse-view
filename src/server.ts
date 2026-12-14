@@ -3,12 +3,17 @@ import "./lib/error-capture";
 import { consumeLastCapturedError } from "./lib/error-capture";
 import { renderErrorPage } from "./lib/error-page";
 import { handleAuth } from "./lib/auth/gate";
+import { env as appEnv } from "./lib/env";
+import { isImportHost } from "./lib/import-host";
 import { handleChatStream } from "./server/agent/stream";
 import { handleApiRequest } from "./server/api/http";
 
 type ServerEntry = {
   fetch: (request: Request, env: unknown, ctx: unknown) => Promise<Response> | Response;
 };
+
+/** Pages served only on IMPORT_HOSTS. Keep in step with the map in deploy/159.65.110.111.conf. */
+const IP_ONLY_PATHS = ["/import", "/scheduled-reports"];
 
 let serverEntryPromise: Promise<ServerEntry> | undefined;
 
@@ -43,6 +48,18 @@ async function normalizeCatastrophicSsrResponse(response: Response): Promise<Res
 export default {
   async fetch(request: Request, env: unknown, ctx: unknown) {
     try {
+      const url = new URL(request.url);
+      // The CSV import and the ad-set reports exist only on IMPORT_HOSTS (the droplet's bare IP).
+      // Everywhere else they are a plain 404, before auth, so a domain does not even show that the
+      // pages exist. Their server fns re-check the host themselves: client-side navigation never
+      // requests these paths.
+      if (
+        IP_ONLY_PATHS.some((p) => url.pathname === p || url.pathname.startsWith(`${p}/`)) &&
+        !isImportHost(url.host, appEnv().IMPORT_HOSTS)
+      ) {
+        return new Response("Not found", { status: 404 });
+      }
+
       // The HTTP API for the Base44 frontend, ahead of the cookie gate on purpose: the gate 302s
       // HTML callers to /login and 401s everything else, neither of which is a sane answer for a
       // bearer-token machine caller. It authenticates itself and returns null for other paths.
@@ -56,7 +73,7 @@ export default {
 
       // Served here rather than as a server fn: server fns serialise one whole return value, and
       // this endpoint's entire purpose is to emit events while the turn is still running.
-      if (new URL(request.url).pathname === "/api/chat/stream") {
+      if (url.pathname === "/api/chat/stream") {
         return await handleChatStream(request);
       }
 

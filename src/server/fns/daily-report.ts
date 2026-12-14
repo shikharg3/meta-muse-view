@@ -1,5 +1,6 @@
 import { and, eq, gte, lte, sql } from "drizzle-orm";
 import { db, schema } from "@/db/client";
+import { getImportedAccountIds } from "@/sync/state";
 import { accountStatus } from "@/server/agg";
 import { disableReasonLabel } from "@/lib/format";
 import { addDays, windowFromDates, type DateWindow } from "@/lib/range";
@@ -54,69 +55,76 @@ export async function fetchDailyEngagementRows(
   accounts: Map<string, ReportAccount>;
   context: EngagementContext;
 }> {
-  const [campaignRows, accountRows, spendRows, trailingRows, clientRows, results, ownership] =
-    await Promise.all([
-      db
-        .select({
-          id: schema.campaigns.id,
-          name: schema.campaigns.name,
-          accountId: schema.campaigns.accountId,
-          effectiveStatus: schema.campaigns.effectiveStatus,
-        })
-        .from(schema.campaigns),
-      db
-        .select({
-          id: schema.accounts.id,
-          currency: schema.accounts.currency,
-          status: schema.accounts.status,
-          disableReason: schema.accounts.disableReason,
-          spendCap: schema.accounts.spendCap,
-          amountSpent: schema.accounts.amountSpent,
-        })
-        .from(schema.accounts),
-      // `insights_breakdown_daily` is the same spend split by dimension; summing it here would
-      // double-count every campaign that carries any breakdown.
-      db
-        .select({
-          entityId: schema.insightsDaily.entityId,
-          spend: sql<number>`coalesce(sum(${schema.insightsDaily.spend}),0)`,
-        })
-        .from(schema.insightsDaily)
-        .where(
-          and(
-            eq(schema.insightsDaily.level, "campaign"),
-            gte(schema.insightsDaily.date, w.since),
-            lte(schema.insightsDaily.date, w.until),
-          ),
-        )
-        .groupBy(schema.insightsDaily.entityId),
-      // Trailing spend for the membership rule. A SECOND grouped query rather than a wider window on
-      // the first: the report must still display yesterday alone.
-      db
-        .select({
-          entityId: schema.insightsDaily.entityId,
-          spend: sql<number>`coalesce(sum(${schema.insightsDaily.spend}),0)`,
-        })
-        .from(schema.insightsDaily)
-        .where(
-          and(
-            eq(schema.insightsDaily.level, "campaign"),
-            gte(schema.insightsDaily.date, trailing.since),
-            lte(schema.insightsDaily.date, trailing.until),
-          ),
-        )
-        .groupBy(schema.insightsDaily.entityId),
-      db.select({ id: schema.clients.id, status: schema.clients.status }).from(schema.clients),
-      objectiveResults(w),
-      loadCampaignOwnership(),
-    ]);
+  const [
+    campaignRows,
+    accountRows,
+    spendRows,
+    trailingRows,
+    clientRows,
+    results,
+    ownership,
+    imported,
+  ] = await Promise.all([
+    db
+      .select({
+        id: schema.campaigns.id,
+        name: schema.campaigns.name,
+        accountId: schema.campaigns.accountId,
+        effectiveStatus: schema.campaigns.effectiveStatus,
+      })
+      .from(schema.campaigns),
+    db
+      .select({
+        id: schema.accounts.id,
+        status: schema.accounts.status,
+        disableReason: schema.accounts.disableReason,
+        spendCap: schema.accounts.spendCap,
+        amountSpent: schema.accounts.amountSpent,
+      })
+      .from(schema.accounts),
+    // `insights_breakdown_daily` is the same spend split by dimension; summing it here would
+    // double-count every campaign that carries any breakdown.
+    db
+      .select({
+        entityId: schema.insightsDaily.entityId,
+        spend: sql<number>`coalesce(sum(${schema.insightsDaily.spend}),0)`,
+      })
+      .from(schema.insightsDaily)
+      .where(
+        and(
+          eq(schema.insightsDaily.level, "campaign"),
+          gte(schema.insightsDaily.date, w.since),
+          lte(schema.insightsDaily.date, w.until),
+        ),
+      )
+      .groupBy(schema.insightsDaily.entityId),
+    // Trailing spend for the membership rule. A SECOND grouped query rather than a wider window on
+    // the first: the report must still display yesterday alone.
+    db
+      .select({
+        entityId: schema.insightsDaily.entityId,
+        spend: sql<number>`coalesce(sum(${schema.insightsDaily.spend}),0)`,
+      })
+      .from(schema.insightsDaily)
+      .where(
+        and(
+          eq(schema.insightsDaily.level, "campaign"),
+          gte(schema.insightsDaily.date, trailing.since),
+          lte(schema.insightsDaily.date, trailing.until),
+        ),
+      )
+      .groupBy(schema.insightsDaily.entityId),
+    db.select({ id: schema.clients.id, status: schema.clients.status }).from(schema.clients),
+    objectiveResults(w),
+    loadCampaignOwnership(),
+    getImportedAccountIds(),
+  ]);
 
   const accounts = new Map<string, ReportAccount>(
     accountRows.map((a) => [
       a.id,
       {
         id: a.id,
-        currency: a.currency,
         status: accountStatus(a.status),
         // The canonical delivery test, not a status comparison: an exhausted prepaid cap stops
         // delivery while the account keeps reporting ACTIVE.
@@ -126,6 +134,8 @@ export async function fetchDailyEngagementRows(
           amountSpent: a.amountSpent,
         }),
         disableReason: disableReasonLabel(a.disableReason),
+        // Kept in the map so `engagementDelivery` can recognise it and leave it out of health.
+        imported: imported.has(a.id),
       },
     ]),
   );

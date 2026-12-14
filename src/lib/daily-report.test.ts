@@ -14,10 +14,10 @@ import {
 
 const account = (id: string, over: Partial<ReportAccount> = {}): ReportAccount => ({
   id,
-  currency: "USD",
   status: "ACTIVE",
   deliverable: true,
   disableReason: null,
+  imported: false,
   ...over,
 });
 
@@ -71,7 +71,7 @@ test("a paused campaign that spent yesterday still reaches the report", () => {
     accountsOf(account("act_1")),
   );
   expect(rows).toHaveLength(1);
-  expect(rows[0]!.spend).toEqual([{ currency: "USD", amount: 250 }]);
+  expect(rows[0]!.spend).toBe(250);
 });
 
 test("unowned campaigns are dropped, not folded into a neighbour", () => {
@@ -84,7 +84,7 @@ test("unowned campaigns are dropped, not folded into a neighbour", () => {
   );
   expect(rows).toHaveLength(1);
   expect(rows[0]!.name).toBe("Wildcasino");
-  expect(rows[0]!.sortSpend).toBe(100);
+  expect(rows[0]!.spend).toBe(100);
 });
 
 test("a shared account's campaigns are attributed per campaign, never duplicated", () => {
@@ -97,7 +97,7 @@ test("a shared account's campaigns are attributed per campaign, never duplicated
     ],
     accountsOf(account("act_shared")),
   );
-  expect(rows.map((r) => [r.name, r.sortSpend])).toEqual([
+  expect(rows.map((r) => [r.name, r.spend])).toEqual([
     ["B", 200],
     ["A", 100],
   ]);
@@ -207,18 +207,15 @@ test("an account with no row is unknown, never deliverable", () => {
   expect(engagementDelivery(["act_missing"], accountsOf()).status).toBe("PENDING");
 });
 
-test("unlike currencies are kept apart, never summed", () => {
+test("an engagement's accounts sum into one USD figure, rounded to cents", () => {
   const rows = aggregate(
     [
-      campaign({ id: "c1", accountId: "act_usd", spend: 800 }),
-      campaign({ id: "c2", accountId: "act_eur", spend: 300 }),
+      campaign({ id: "c1", accountId: "act_a", spend: 800.1 }),
+      campaign({ id: "c2", accountId: "act_b", spend: 300.2 }),
     ],
-    accountsOf(account("act_usd"), account("act_eur", { currency: "EUR" })),
+    accountsOf(account("act_a"), account("act_b")),
   );
-  expect(rows[0]!.spend).toEqual([
-    { currency: "USD", amount: 800 },
-    { currency: "EUR", amount: 300 },
-  ]);
+  expect(rows[0]!.spend).toBe(1100.3);
 });
 
 test("engagements sort by spend, ties broken by name", () => {
@@ -236,8 +233,7 @@ test("engagements sort by spend, ties broken by name", () => {
 const row = (over: Partial<EngagementRow> = {}): EngagementRow => ({
   clientId: "cl1",
   name: "Client",
-  spend: [{ currency: "USD", amount: 10 }],
-  sortSpend: 10,
+  spend: 10,
   results: [{ label: "Purchases", count: 1 }],
   health: { status: "ACTIVE", reason: null },
   campaignCount: 1,
@@ -284,7 +280,7 @@ test("yesterday's spend does not decide membership — a dark day keeps a runnin
     notionStatus: new Map([["cl1", "Live"]]),
   });
   expect(rows).toHaveLength(1);
-  expect(rows[0]!.spend).toEqual([{ currency: "USD", amount: 0 }]);
+  expect(rows[0]!.spend).toBe(0);
   expect(rows[0]!.trailingSpend).toBe(400);
 });
 

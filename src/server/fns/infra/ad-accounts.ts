@@ -17,9 +17,13 @@ export interface AdAccountView {
     name: string;
     status: string | null;
     disableReason: number | null;
+    /** USD cents, like every stored money figure. */
     spendCap: number | null;
     balance: number | null;
-    currency: string;
+    /** Unit of `spendCap`/`balance` — always "USD". */
+    currency: "USD";
+    /** The account's Meta billing currency (e.g. "INR") — a fact, not the unit of any figure here. */
+    billingCurrency: string;
   } | null;
 }
 
@@ -63,7 +67,8 @@ export async function fetchAdAccounts(): Promise<AdAccountView[]> {
             disableReason: r.disableReason,
             spendCap: r.spendCap,
             balance: r.balance,
-            currency: r.currency ?? "USD",
+            currency: "USD" as const,
+            billingCurrency: r.currency ?? "USD",
           }
         : null,
     }))

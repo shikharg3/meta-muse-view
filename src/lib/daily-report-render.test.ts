@@ -7,8 +7,7 @@ const DAY = "2026-08-31"; // a Monday
 const row = (over: Partial<EngagementRow> = {}): EngagementRow => ({
   clientId: "cl1",
   name: "wildcasino.ag (June/July 2026)",
-  spend: [{ currency: "USD", amount: 1240.5 }],
-  sortSpend: 1240.5,
+  spend: 1240.5,
   results: [{ label: "Purchases", count: 83 }],
   health: { status: "ACTIVE", reason: null },
   campaignCount: 2,
@@ -47,28 +46,22 @@ test("an exhausted prepaid account reads as out of budget, not disabled", () => 
   expect(msg).not.toContain("DISABLED");
 });
 
-test("mixed objectives are listed, mixed currencies are joined not summed", () => {
+test("mixed objectives are listed", () => {
   const [msg] = renderDailyReport(DAY, [
     row({
-      spend: [
-        { currency: "USD", amount: 800 },
-        { currency: "EUR", amount: 300 },
-      ],
       results: [
         { label: "Leads", count: 27 },
         { label: "Purchases", count: 4 },
       ],
     }),
   ]);
-  expect(msg).toContain("$800.00 + €300.00");
   expect(msg).toContain("27 Leads, 4 Purchases");
-  expect(msg).not.toContain("1,100");
 });
 
 test("the total names engagements rather than claiming to be the day's spend", () => {
   const [msg] = renderDailyReport(DAY, [
-    row({ spend: [{ currency: "USD", amount: 1000 }], sortSpend: 1000 }),
-    row({ clientId: "cl2", name: "Farside (2)", spend: [{ currency: "USD", amount: 500 }] }),
+    row({ spend: 1000 }),
+    row({ clientId: "cl2", name: "Farside (2)", spend: 500 }),
   ]);
   expect(msg).toContain("Total: $1,500.00 across 2 engagements");
   expect(msg).not.toContain("Total spend");
@@ -96,8 +89,7 @@ test("a long list splits into numbered messages that all fit Telegram's limit", 
     row({
       clientId: `cl${i}`,
       name: `Engagement number ${i} with a fairly long board title (Aug/Sep 2026)`,
-      spend: [{ currency: "USD", amount: 1000 - i }],
-      sortSpend: 1000 - i,
+      spend: 1000 - i,
     }),
   );
   const msgs = renderDailyReport(DAY, rows);
@@ -112,8 +104,7 @@ test("splitting loses no engagement and totals only once, on the last message", 
     row({
       clientId: `cl${i}`,
       name: `Engagement ${i} with a deliberately long padded board title here`,
-      spend: [{ currency: "USD", amount: 10 }],
-      sortSpend: 10,
+      spend: 10,
     }),
   );
   const msgs = renderDailyReport(DAY, rows);
