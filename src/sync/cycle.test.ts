@@ -9,9 +9,17 @@ import {
   mapPool,
   refreshAccountIds,
   runCycle,
+  isSyncRunning,
   MIN_CYCLE_GAP_MS,
 } from "./cycle";
-import { getCheckpoint, recordServiceHealth, msSinceLastCycle } from "./state";
+import {
+  getCheckpoint,
+  recordServiceHealth,
+  msSinceLastCycle,
+  requestSync,
+  takeSyncRequest,
+} from "./state";
+import { MAX_CYCLE_MIN } from "@/lib/health-lines";
 import { addDays } from "@/lib/range";
 import { fakeInsightsClient } from "@/meta/fake-client";
 
@@ -205,4 +213,25 @@ test("the cooldown lapses once the gap has passed", async () => {
     .from(schema.serviceHealth)
     .where(eq(schema.serviceHealth.service, "sync-cycle"));
   expect(ran.note).not.toBe("core: completed");
+});
+
+test("isSyncRunning reads the worker's pass and the request queue, not this process", async () => {
+  await db.execute(sql`truncate table service_health, meta_connections cascade`);
+  expect(await isSyncRunning()).toBe(false);
+  // A request waiting for the worker already counts: the button must not offer a second one.
+  await requestSync("core");
+  expect(await isSyncRunning()).toBe(true);
+  await takeSyncRequest();
+  await recordServiceHealth("sync-cycle", true, "core: running");
+  expect(await isSyncRunning()).toBe(true);
+  // A worker killed mid-pass leaves `running` behind; past MAX_CYCLE_MIN it is not a sync.
+  await db
+    .update(schema.serviceHealth)
+    .set({ checkedAt: new Date(Date.now() - MAX_CYCLE_MIN * 60_000 - 60_000) })
+    .where(eq(schema.serviceHealth.service, "sync-cycle"));
+  expect(await isSyncRunning()).toBe(false);
+  await recordServiceHealth("sync-cycle", true, "core: completed");
+  expect(await isSyncRunning()).toBe(false);
+  await recordServiceHealth("sync-cycle", false, "core: failed — boom");
+  expect(await isSyncRunning()).toBe(false);
 });

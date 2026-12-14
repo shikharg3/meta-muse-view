@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import { db, schema } from "@/db/client";
-import { runCycle, isCycleRunning } from "@/sync/cycle";
+import { isSyncRunning } from "@/sync/cycle";
+import { requestSync } from "@/sync/state";
 import { requireAdmin, audit } from "./auth";
 
 /** Synced tables holding an imported account's rows, keyed by `account_id`. */
@@ -63,32 +64,33 @@ export async function wipeSyncedData(): Promise<void> {
 
 export interface ResetResult {
   ok: true;
-  /** False when a cycle was already in flight in this process (wipe still happened). */
+  /** False when the worker already had a pass in flight; the full resync runs right after it. */
   syncStarted: boolean;
 }
 
-/** Wipe all synced data, then kick off a full resync in the background. */
+/**
+ * Wipe all synced data, then ask the `meta-sync` worker for a full resync. Never runs the cycle
+ * here: this is a web server, and the worker is the only writer (`requestSync`).
+ */
 export async function resetAndResync(): Promise<ResetResult> {
   await requireAdmin();
-  await audit("sync.reset", "wiped all synced data and triggered a full resync");
+  await audit("sync.reset", "wiped all synced data and requested a full resync");
   await wipeSyncedData();
-  if (isCycleRunning()) return { ok: true, syncStarted: false };
-  // `force`: a human clicked this. The restart cooldown exists to stop repeated AUTOMATIC sweeps,
-  // not to override a deliberate instruction.
-  void runCycle({ full: true, force: true }).catch((e) =>
-    console.error("[reset] background resync failed:", e),
-  );
-  return { ok: true, syncStarted: true };
+  const busy = await isSyncRunning();
+  await requestSync("full");
+  return { ok: true, syncStarted: !busy };
 }
 
-/** Kick a fresh CORE refresh (headline metrics, active accounts — fast) in the background; no wipe.
- *  The daily full pass still covers all metrics + breakdowns. Admin-only. */
+/**
+ * Ask the `meta-sync` worker for a CORE refresh (headline metrics, active accounts — fast); no wipe.
+ * The worker picks it up within seconds, between its own passes, and runs it past the restart
+ * cooldown. `started: false` when a pass is already in flight or requested, which brings the data
+ * current anyway. The daily full pass still covers all metrics + breakdowns. Admin-only.
+ */
 export async function triggerSync(): Promise<{ ok: true; started: boolean }> {
   await requireAdmin();
-  if (isCycleRunning()) return { ok: true, started: false };
-  await audit("sync.manual", "triggered a manual core refresh");
-  void runCycle({ full: false, force: true }).catch((e) =>
-    console.error("[sync] manual core refresh failed:", e),
-  );
+  if (await isSyncRunning()) return { ok: true, started: false };
+  await audit("sync.manual", "requested a manual core refresh");
+  await requestSync("core");
   return { ok: true, started: true };
 }

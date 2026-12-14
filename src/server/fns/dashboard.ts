@@ -47,7 +47,7 @@ import type {
   KpiDeltas,
   TrendPoint,
 } from "@/lib/types";
-import { isCycleRunning } from "@/sync/cycle";
+import { isSyncRunning } from "@/sync/cycle";
 
 const num = (v: unknown): number => Number(v ?? 0);
 
@@ -1388,7 +1388,7 @@ export async function fetchBusinessSummary(): Promise<{
     businesses,
     accountCount: num(counted?.count),
     lastSyncAt: last && !Number.isNaN(last.getTime()) ? last.toISOString() : null,
-    syncRunning: isCycleRunning(),
+    syncRunning: await isSyncRunning(),
   };
 }
 

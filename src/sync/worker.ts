@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { runCycle, runBackfillCycle } from "./cycle";
+import { hasSyncRequest, takeSyncRequest } from "./state";
 import { purgeExcluded } from "./exclusions";
 import { convertLegacyFx } from "./fx-legacy";
 import {
@@ -27,6 +28,27 @@ const today = () => new Date().toISOString().slice(0, 10);
 // Minimum spacing between check-in iterations, matching `POLL_TIMEOUT_SEC` in ./jobs/checkin so the
 // loop's cadence is the same whether or not the long-poll is actually blocking.
 const CHECKIN_INTERVAL_MS = 30_000;
+// How often the sync loop looks for a manual request ("Sync now", a reset) while it backfills or
+// waits for the next hour: the latency between the click and the pass starting.
+const REQUEST_POLL_MS = 15_000;
+
+/** Set while a manual sync request waits in Postgres (`requestSync`); the backfill yields to it. */
+let requestPending = false;
+
+/**
+ * Keeps `requestPending` current. A flag rather than a query in the backfill's stop check, which
+ * runs between every account and must stay synchronous.
+ */
+async function watchSyncRequests(): Promise<void> {
+  for (;;) {
+    try {
+      requestPending = await hasSyncRequest();
+    } catch (e) {
+      console.error("[sync] sync request check failed:", e);
+    }
+    await sleep(REQUEST_POLL_MS);
+  }
+}
 
 /**
  * SINGLE INSTANCE ASSUMPTION — read this before scaling the worker.
@@ -222,18 +244,39 @@ if (process.argv.includes("--purge-exclusions")) {
   console.log("[sync] scheduler started (hourly CORE refresh + daily full + continuous backfill)");
   // Started ALONGSIDE the sync loop, never inside it — see notificationsLoop's comment for why.
   void notificationsLoop();
+  void watchSyncRequests();
   void (async () => {
     // Seed with today so a restart/deploy does NOT re-trigger the ~4.5h full refresh; it runs once
-    // at the next UTC day boundary, and nothing in the UI can force it: Settings → "Sync now" calls
-    // triggerSync(), which passes `full: false`. The daily pass is therefore the only SCHEDULED
-    // writer of the board's `🤖 Account Status`; "Sync Notion" re-runs that write on demand.
+    // at the next UTC day boundary. The UI can ask for one only through Settings → reset, which
+    // wipes the data first; "Sync now" asks for CORE. The daily pass is otherwise the only writer of
+    // the board's `🤖 Account Status`; "Sync Notion" re-runs that write on demand.
     let lastFullDay = today();
+    // When the next scheduled refresh is due; the first one at boot.
+    let due = Date.now();
     for (;;) {
+      // Wait for the hour, waking early for a manual request from a web server.
+      while (Date.now() < due && !requestPending)
+        await sleep(Math.min(REQUEST_POLL_MS, due - Date.now()));
+      const request = await takeSyncRequest().catch(async (e) => {
+        // Paced: the request row (and so the flag) outlives a failed claim, and without the pause
+        // the wait above would no longer block and this would retry in a tight loop.
+        console.error("[sync] sync request claim failed:", e);
+        await sleep(REQUEST_POLL_MS);
+        return null;
+      });
+      requestPending = false;
+      // The flag can outlive its request by one poll; nothing claimed and nothing due is no tick.
+      if (!request && Date.now() < due) continue;
       const t0 = Date.now();
+      // Paced from this start whether or not the tick does any work — a skipped cycle must not turn
+      // the loop into a spin — and a manual pass restarts the hour, as any refresh would.
+      due = t0 + HOUR_MS;
+      if (request) console.log(`[sync] manual ${request} refresh requested`);
       // One full (all 219 metrics + breakdowns) refresh per calendar day; every other hour pulls
-      // just the CORE KPIs so the refresh stays fast and leaves the hour to backfill.
-      const full = today() !== lastFullDay;
-      const ran = await runCycle({ full }).catch((e) => {
+      // just the CORE KPIs so the refresh stays fast and leaves the hour to backfill. A request is
+      // a human's instruction, so it runs past the restart cooldown.
+      const full = today() !== lastFullDay || request === "full";
+      const ran = await runCycle({ full, force: request !== null }).catch((e) => {
         console.error("[sync] refresh failed:", e);
         return true; // it started and failed; treat the slot as spent
       });
@@ -253,15 +296,13 @@ if (process.argv.includes("--purge-exclusions")) {
       // Meta, that applies to history too — otherwise a run of deploys still grants each restart a
       // fresh hour-long backfill budget, which is most of the traffic the refresh cooldown saves.
       if (ran) {
-        // Backfill until the next hour, but ALWAYS at least BACKFILL_MIN_MS.
-        await runBackfillCycle(Math.max(t0 + HOUR_MS, Date.now() + BACKFILL_MIN_MS)).catch((e) =>
-          console.error("[sync] backfill failed:", e),
-        );
+        // Backfill until the next hour, but ALWAYS at least BACKFILL_MIN_MS — unless a manual
+        // request arrives, which a human is waiting on; the backfill resumes after that pass.
+        await runBackfillCycle(
+          Math.max(due, Date.now() + BACKFILL_MIN_MS),
+          () => requestPending,
+        ).catch((e) => console.error("[sync] backfill failed:", e));
       }
-      // Always pace to the top of the hour, whether or not this tick did any work — a skipped
-      // cycle must not turn the loop into a spin.
-      const rest = t0 + HOUR_MS - Date.now();
-      if (rest > 0) await sleep(rest);
     }
   })();
 }

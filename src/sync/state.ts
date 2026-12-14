@@ -1,4 +1,4 @@
-import { and, eq, isNotNull, desc, lt } from "drizzle-orm";
+import { and, eq, isNotNull, desc, lt, sql } from "drizzle-orm";
 import { db, schema } from "@/db/client";
 import type { InsightsClient, MetaApiEvent } from "@/meta/types";
 
@@ -160,6 +160,57 @@ export async function msSinceLastCycle(service: string): Promise<number | null> 
     .where(eq(schema.serviceHealth.service, service));
   if (!row?.checkedAt) return null;
   return Date.now() - row.checkedAt.getTime();
+}
+
+/**
+ * A manual sync waiting for the worker: "Sync now" asks for `core`, a reset for `full`.
+ *
+ * Only `meta-sync` runs cycles. The web servers (meta-web, and meta-web-next behind the Base44 app)
+ * used to run one in-process when an admin clicked, with whatever sync code THEIR build carried —
+ * on 2026-12-14 a stale meta-web-next build wrote VND spend over the USD rows. A request is a row
+ * under this `service_health` key instead, the same table that already carries the worker's
+ * cross-process cycle clock, and the worker claims it between its own passes.
+ */
+const SYNC_REQUEST_SERVICE = "sync-request";
+
+export type SyncRequest = "core" | "full";
+
+/**
+ * Ask the worker for a sync. Requests coalesce into one row: a `full` asked for while a `core` waits
+ * (or the other way round) leaves a `full`, which covers both; the earliest ask time is kept.
+ */
+export async function requestSync(kind: SyncRequest): Promise<void> {
+  const t = schema.serviceHealth;
+  await db
+    .insert(t)
+    .values({ service: SYNC_REQUEST_SERVICE, ok: true, checkedAt: new Date(), note: kind })
+    .onConflictDoUpdate({
+      target: t.service,
+      set: {
+        note: sql`CASE WHEN ${t.note} = 'full' OR excluded.note = 'full' THEN 'full' ELSE 'core' END`,
+        checkedAt: sql`least(${t.checkedAt}, excluded.checked_at)`,
+      },
+    });
+}
+
+/** True while a request waits for the worker to claim it. */
+export async function hasSyncRequest(): Promise<boolean> {
+  const [row] = await db
+    .select({ service: schema.serviceHealth.service })
+    .from(schema.serviceHealth)
+    .where(eq(schema.serviceHealth.service, SYNC_REQUEST_SERVICE));
+  return Boolean(row);
+}
+
+/** Claim the waiting request, or null when there is none. One statement, so a request is never
+ *  claimed twice and one written meanwhile is never lost. */
+export async function takeSyncRequest(): Promise<SyncRequest | null> {
+  const [row] = await db
+    .delete(schema.serviceHealth)
+    .where(eq(schema.serviceHealth.service, SYNC_REQUEST_SERVICE))
+    .returning({ note: schema.serviceHealth.note });
+  if (!row) return null;
+  return row.note === "full" ? "full" : "core";
 }
 
 export interface Checkpoint {

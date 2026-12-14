@@ -34,12 +34,15 @@ import {
   recordObservedTier,
   recordConnectionSync,
   recordServiceHealth,
+  getServiceHealth,
+  hasSyncRequest,
   msSinceLastCycle,
 } from "./state";
 import { runOnce, type Jobs } from "./run";
 import { syncCreativeImages, syncCreativeSpecs } from "./jobs/creative-specs";
 import { triggerCreativeMirror } from "./jobs/creative-mirror";
 import { env } from "@/lib/env";
+import { MAX_CYCLE_MIN } from "@/lib/health-lines";
 import {
   detectSpendDropAlerts,
   detectAccountAlerts,
@@ -350,9 +353,18 @@ export async function mapPool<T>(
 
 let running = false;
 
-/** True while a cycle started by this process is in flight. */
-export function isCycleRunning(): boolean {
-  return running;
+/**
+ * True while the worker has a pass in flight or a manual request waiting for it — what the UI's
+ * "Syncing…" reads. Read from Postgres because the web servers that ask never run a cycle
+ * themselves (`requestSync`); a process-local flag there would always say no. A pass still claiming
+ * `running` past {@link MAX_CYCLE_MIN} is a worker that died mid-pass, not a sync, so it does not
+ * count — the same cut-off the health badge uses.
+ */
+export async function isSyncRunning(): Promise<boolean> {
+  if (await hasSyncRequest()) return true;
+  const cycle = await getServiceHealth(CYCLE_SERVICE);
+  if (!cycle?.ok || !cycle.note?.endsWith(": running") || !cycle.checkedAt) return false;
+  return Date.now() - Date.parse(cycle.checkedAt) <= MAX_CYCLE_MIN * 60_000;
 }
 
 /**
@@ -380,12 +392,12 @@ const CYCLE_START_SERVICE = "sync-cycle-start";
 
 /**
  * One full sync cycle (token health → per-account structure/insights/breakdowns).
- * Re-entrant safe within a process: overlapping calls are skipped. The hourly
- * worker and the web server are separate processes, so a concurrent run there is
- * possible but harmless — every job is an idempotent upsert.
+ * Re-entrant safe within a process: overlapping calls are skipped. Only the `meta-sync` worker
+ * calls it — the web servers queue a request for it (`requestSync`) instead of running one, so
+ * every write comes from the one deployed sync build.
  *
- * `force` bypasses the restart cooldown for deliberate human action — Settings → "Sync now" and
- * `--once`. Automatic paths must never pass it.
+ * `force` bypasses the restart cooldown for deliberate human action — a claimed manual request
+ * and `--once`. Automatic paths must never pass it.
  */
 export async function runCycle(opts: { full?: boolean; force?: boolean } = {}): Promise<boolean> {
   if (running) {
@@ -683,6 +695,15 @@ export async function runCycle(opts: { full?: boolean; force?: boolean } = {}): 
           : ""),
     );
     return true;
+  } catch (e) {
+    // Without this a pass that threw would read `running` until the next one started, and the UI
+    // would show "Syncing…" (and refuse "Sync now") for the rest of the hour.
+    await recordServiceHealth(
+      CYCLE_SERVICE,
+      false,
+      `${opts.full ? "full" : "core"}: failed — ${e instanceof Error ? e.message : String(e)}`,
+    ).catch(() => undefined);
+    throw e;
   } finally {
     running = false;
   }
@@ -691,8 +712,9 @@ export async function runCycle(opts: { full?: boolean; force?: boolean } = {}): 
 /**
  * Advance the historical backfill in bounded parallel (tier-sized concurrency). Runs separately from
  * the hourly refresh so deep history never delays recent data, and stops at `deadlineMs` (the worker
- * passes the time left until the next refresh). Uses a wider-concurrency limiter than the refresh to
- * overlap the async report polling latency.
+ * passes the time left until the next refresh) or as soon as `interrupted` says so (a manual sync
+ * request is waiting). Uses a wider-concurrency limiter than the refresh to overlap the async
+ * report polling latency.
  *
  * Account selection is the SAME rule the hourly core refresh applies (`refreshAccountIds`): an
  * already-structured DISABLED account is skipped. It previously ran over every account in the
@@ -701,7 +723,10 @@ export async function runCycle(opts: { full?: boolean; force?: boolean } = {}): 
  * A disabled account keeps whatever history it already has, and re-enabling it puts it straight back
  * in scope because enumeration keeps `accounts.status` current.
  */
-export async function runBackfillCycle(deadlineMs?: number): Promise<void> {
+export async function runBackfillCycle(
+  deadlineMs?: number,
+  interrupted: () => boolean = () => false,
+): Promise<void> {
   // A connection whose token is known dead would only trip its circuit breaker; the refresh cycle
   // re-checks it hourly and brings it back here once it passes.
   const connections = (await listConnections({ enabledOnly: true })).filter(
@@ -727,7 +752,8 @@ export async function runBackfillCycle(deadlineMs?: number): Promise<void> {
   const disabled = new Set(
     rows.filter((a) => accountStatus(a.status) === "DISABLED").map((a) => a.id),
   );
-  const pastDeadline = (): boolean => deadlineMs !== undefined && Date.now() >= deadlineMs;
+  const pastDeadline = (): boolean =>
+    (deadlineMs !== undefined && Date.now() >= deadlineMs) || interrupted();
   // Separate apps, separate budgets: each connection backfills its own accounts concurrently.
   await Promise.all(
     connections.map((conn) =>
